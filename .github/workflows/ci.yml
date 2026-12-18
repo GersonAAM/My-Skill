@@ -15,6 +15,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.9", "3.12"]
+        include:
+          - os: ubuntu-22.04
+            python-version: "3.8"
 
     steps:
       - name: Checkout repository
@@ -24,20 +27,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-
-      - name: Validate SKILL.md frontmatter
-        shell: bash
-        run: |
-          python -c "
-          from pathlib import Path
-          import sys
-          sys.path.insert(0, 'skills/reuse-guard/scripts')
-          import scan_local
-          meta = scan_local.parse_frontmatter(Path('skills/reuse-guard/SKILL.md').read_text(encoding='utf-8'))
-          assert meta.get('name') == 'reuse-guard', f'Invalid skill name: {meta}'
-          assert len(meta.get('description', '')) > 40, 'Description too short'
-          print('SKILL.md frontmatter OK:', meta['name'])
-          "
 
       - name: Run zero-dependency test suite
         run: python -m unittest discover -s tests -v

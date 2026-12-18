@@ -346,50 +346,121 @@ class ReuseGuardTestSuite(unittest.TestCase):
         self.assertEqual(rem_upper["status"], "ok")
 
     # ------------------------------------------------------------------
-    # #6 & #11: Claude Code nested plugins, plugin.json standard, venv-* skills, kind inference
+    # #6 & #11: Claude Code installed_plugins.json (ignores marketplaces/ & disabled),
+    #           plugin.json standard, venv-* skills, kind inference
     # ------------------------------------------------------------------
-    def test_claude_code_deep_plugins_venv_names_and_kind_inference(self) -> None:
-        plugins_root = self.base / ".claude" / "plugins"
-        # Deep cache skill (depth 6-7): cache/<mkt>/<org>/<plugin>/<ver>/skills/<skill>/SKILL.md
-        hyper_dir = (
-            plugins_root
-            / "cache"
-            / "community"
-            / "org"
-            / "hyperframes-pkg"
-            / "1.4.2"
-            / "skills"
-            / "hyperframes"
-        )
-        hyper_dir.mkdir(parents=True)
-        (hyper_dir / "SKILL.md").write_text(
+    def test_claude_code_installed_plugins_excludes_uninstalled_marketplaces_and_disabled(self) -> None:
+        fake_home = self.base / "home"
+        proj_a = self.base / "projA"
+        proj_b = self.base / "projB"
+        proj_a.mkdir(parents=True)
+        proj_b.mkdir(parents=True)
+
+        claude_plugins = fake_home / ".claude" / "plugins"
+
+        # 1. Installed & enabled plugin in cache (depth 6-7)
+        hyper_install = claude_plugins / "cache" / "community" / "org" / "hyperframes-pkg" / "1.4.2"
+        (hyper_install / "skills" / "hyperframes").mkdir(parents=True)
+        (hyper_install / "skills" / "hyperframes" / "SKILL.md").write_text(
             "---\nname: hyperframes\ndescription: Interactive frame workflow.\n---\n",
             encoding="utf-8",
         )
 
-        # Plugin with .claude-plugin/plugin.json referencing external "./cfg/mcp.json" string path
-        ext_mcp_plug = plugins_root / "marketplaces" / "official" / "plugins" / "sentry-bridge"
-        (ext_mcp_plug / ".claude-plugin").mkdir(parents=True)
-        (ext_mcp_plug / "cfg").mkdir(parents=True)
-        (ext_mcp_plug / ".claude-plugin" / "plugin.json").write_text(
+        # 2. Installed plugin with .claude-plugin/plugin.json referencing "./cfg/mcp.json"
+        sentry_install = claude_plugins / "cache" / "official" / "sentry-bridge" / "1.0.0"
+        (sentry_install / ".claude-plugin").mkdir(parents=True)
+        (sentry_install / "cfg").mkdir(parents=True)
+        (sentry_install / ".claude-plugin" / "plugin.json").write_text(
             json.dumps({"name": "sentry-bridge", "mcpServers": "./cfg/mcp.json"}),
             encoding="utf-8",
         )
-        (ext_mcp_plug / "cfg" / "mcp.json").write_text(
+        (sentry_install / "cfg" / "mcp.json").write_text(
             json.dumps({"mcpServers": {"sentry-issues": {"command": "npx", "args": ["sentry-mcp"]}}}),
             encoding="utf-8",
         )
 
-        # Deep marketplace MCP (depth 4): marketplaces/<mkt>/plugins/<plug>/.mcp.json
-        mkt_plug = plugins_root / "marketplaces" / "official" / "plugins" / "linear-sync"
-        mkt_plug.mkdir(parents=True)
-        (mkt_plug / ".mcp.json").write_text(
-            json.dumps({"mcpServers": {"linear-tracker": {"command": "npx", "args": ["linear-mcp"]}}}),
+        # 3. Installed plugin explicitly disabled via settings.json `enabledPlugins: false`
+        disabled_install = claude_plugins / "cache" / "official" / "disabled-plug" / "1.0.0"
+        (disabled_install / "skills" / "disabled-skill").mkdir(parents=True)
+        (disabled_install / "skills" / "disabled-skill" / "SKILL.md").write_text(
+            "---\nname: disabled-skill\ndescription: Turned off in settings.\n---\n",
             encoding="utf-8",
         )
 
-        # Plugin with plugin.json declaring "skills": "./skills" alongside inactive backup folder
-        bundled = plugins_root / "bundled-kit"
+        # 4. Project-scoped installed plugin (only active inside projA)
+        scoped_install = claude_plugins / "cache" / "official" / "proj-scoped" / "1.0.0"
+        (scoped_install / "skills" / "proj-a-skill").mkdir(parents=True)
+        (scoped_install / "skills" / "proj-a-skill" / "SKILL.md").write_text(
+            "---\nname: proj-a-skill\ndescription: Scoped to projA.\n---\n",
+            encoding="utf-8",
+        )
+
+        # 5. UNINSTALLED marketplace catalog plugins (discord MCP + fakechat skill) — MUST NOT APPEAR!
+        uninstalled_discord = claude_plugins / "marketplaces" / "official" / "plugins" / "discord"
+        uninstalled_discord.mkdir(parents=True)
+        (uninstalled_discord / ".mcp.json").write_text(
+            json.dumps({"mcpServers": {"discord-bot": {"command": "npx", "args": ["discord-mcp"]}}}),
+            encoding="utf-8",
+        )
+        uninstalled_fakechat = (
+            claude_plugins / "marketplaces" / "official" / "plugins" / "fakechat" / "skills" / "fakechat"
+        )
+        uninstalled_fakechat.mkdir(parents=True)
+        (uninstalled_fakechat / "SKILL.md").write_text(
+            "---\nname: fakechat\ndescription: Uninstalled catalog plugin.\n---\n",
+            encoding="utf-8",
+        )
+
+        # 6. Orphaned uninstalled cache directory not listed in installed_plugins.json — MUST NOT APPEAR!
+        orphan_cache = claude_plugins / "cache" / "official" / "old-orphan" / "0.1.0" / "skills" / "orphan"
+        orphan_cache.mkdir(parents=True)
+        (orphan_cache / "SKILL.md").write_text(
+            "---\nname: orphan-skill\ndescription: Stale cache not installed.\n---\n",
+            encoding="utf-8",
+        )
+
+        # Write installed_plugins.json and ~/.claude/settings.json
+        (claude_plugins / "installed_plugins.json").write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "plugins": {
+                        "hyperframes@community": [
+                            {"scope": "user", "installPath": str(hyper_install)}
+                        ],
+                        "sentry-bridge@official": [
+                            {"scope": "user", "installPath": str(sentry_install)}
+                        ],
+                        "disabled-plug@official": [
+                            {"scope": "user", "installPath": str(disabled_install)}
+                        ],
+                        "proj-scoped@official": [
+                            {
+                                "scope": "project",
+                                "projectPath": str(proj_a),
+                                "installPath": str(scoped_install),
+                            }
+                        ],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (fake_home / ".claude" / "settings.json").write_text(
+            json.dumps(
+                {
+                    "enabledPlugins": {
+                        "hyperframes@community": True,
+                        "disabled-plug@official": False,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Direct plugin folder WITHOUT installed_plugins.json (e.g., ~/.gemini/config/plugins)
+        gemini_plugins = fake_home / ".gemini" / "config" / "plugins"
+        bundled = gemini_plugins / "bundled-kit"
         (bundled / "skills" / "active-skill").mkdir(parents=True)
         (bundled / "skills.backup" / "inactive-skill").mkdir(parents=True)
         (bundled / "plugin.json").write_text(
@@ -425,20 +496,43 @@ class ReuseGuardTestSuite(unittest.TestCase):
             encoding="utf-8",
         )
 
-        discovered = scan_local.discover_plugin_ecosystem(plugins_root)
-        discovered.extend(scan_local.discover_skills_in_dir(user_skills, "user-skill"))
-        discovered.extend(scan_local.load_registered_tools(self.registry_file))
-        by_name = {d["name"]: d for d in discovered}
+        # Scan inside projA
+        discovered_a = scan_local.discover_plugin_ecosystem(
+            claude_plugins, home_dir=fake_home, project_dir=proj_a
+        )
+        discovered_a.extend(
+            scan_local.discover_plugin_ecosystem(
+                gemini_plugins, home_dir=fake_home, project_dir=proj_a
+            )
+        )
+        discovered_a.extend(scan_local.discover_skills_in_dir(user_skills, "user-skill"))
+        discovered_a.extend(scan_local.load_registered_tools(self.registry_file))
+        by_name_a = {d["name"]: d for d in discovered_a}
 
-        self.assertIn("hyperframes", by_name)
-        self.assertIn("sentry-issues", by_name)
-        self.assertIn("linear-tracker", by_name)
-        self.assertIn("active-kit-skill", by_name)
-        self.assertNotIn("inactive-kit-skill", by_name)
-        self.assertIn("venv-doctor", by_name)
-        self.assertNotIn("inside-real-venv", by_name)
-        self.assertIn("custom-weather", by_name)
-        self.assertEqual(by_name["custom-weather"]["kind"], "mcp")
+        self.assertIn("hyperframes", by_name_a)
+        self.assertIn("sentry-issues", by_name_a)
+        self.assertIn("proj-a-skill", by_name_a)
+        self.assertIn("active-kit-skill", by_name_a)
+        self.assertIn("venv-doctor", by_name_a)
+        self.assertIn("custom-weather", by_name_a)
+        self.assertEqual(by_name_a["custom-weather"]["kind"], "mcp")
+
+        # Verify uninstalled marketplace plugins, orphan cache, disabled plugins, and inactive dirs are EXCLUDED
+        for must_exclude in (
+            "discord-bot",
+            "fakechat",
+            "orphan-skill",
+            "disabled-skill",
+            "inactive-kit-skill",
+            "inside-real-venv",
+        ):
+            self.assertNotIn(must_exclude, by_name_a, f"Unexpectedly discovered {must_exclude}")
+
+        # Scan inside projB -> project-scoped plugin for projA must NOT appear
+        discovered_b = scan_local.discover_plugin_ecosystem(
+            claude_plugins, home_dir=fake_home, project_dir=proj_b
+        )
+        self.assertNotIn("proj-a-skill", {d["name"] for d in discovered_b})
 
     # ------------------------------------------------------------------
     # #7 & #9: ~/.claude.json per-project MCP scoping & settings.local.json
@@ -586,6 +680,22 @@ class ReuseGuardTestSuite(unittest.TestCase):
             summary="Extracts English and Spanish transcripts from video URLs",
             tags="youtube,transcript",
         )
+
+        # Single-word exact tag query ("youtube") preserves high score (>= 0.90)
+        buf_single = io.StringIO()
+        with mock.patch("sys.stdout", buf_single):
+            scan_local.main(
+                [
+                    "--query",
+                    "youtube",
+                    "--registry",
+                    str(self.registry_file),
+                    "--no-default-paths",
+                ]
+            )
+        single_payload = json.loads(buf_single.getvalue())
+        self.assertEqual(len(single_payload["matches"]), 1)
+        self.assertGreaterEqual(single_payload["matches"][0]["score"], 0.90)
 
         # True bilingual synonym query ("subtítulos youtube") scores >= 0.85
         buf_hit = io.StringIO()

@@ -829,13 +829,45 @@ def discover_skills_in_dir(
     return results
 
 
+def _load_claude_enabled_plugins(
+    home_dir: Optional[Path],
+    project_dir: Optional[Path],
+) -> Dict[str, bool]:
+    """Merge Claude Code `enabledPlugins` flags (user -> project -> project.local)."""
+    merged: Dict[str, bool] = {}
+    candidates: List[Path] = []
+    if home_dir is not None:
+        candidates.append(home_dir / ".claude" / "settings.json")
+    if project_dir is not None:
+        candidates.append(project_dir / ".claude" / "settings.json")
+        candidates.append(project_dir / ".claude" / "settings.local.json")
+
+    for cfg_file in candidates:
+        if not cfg_file.is_file():
+            continue
+        try:
+            data = json.loads(cfg_file.read_text(encoding="utf-8", errors="ignore"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        enabled_obj = data.get("enabledPlugins")
+        if isinstance(enabled_obj, dict):
+            for plug_id, flag in enabled_obj.items():
+                if isinstance(plug_id, str) and isinstance(flag, bool):
+                    merged[plug_id] = flag
+    return merged
+
+
 def discover_plugin_ecosystem(
     plugins_root: Path,
     skill_label: str = "user-plugin-skill",
     mcp_label: str = "plugin-mcp",
     max_depth: int = 8,
+    home_dir: Optional[Path] = None,
+    project_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
-    """Discover skills and MCP servers across nested plugin trees (e.g., ~/.claude/plugins)."""
+    """Discover skills and MCP servers from installed plugins ONLY (never uninstalled marketplace catalogs)."""
     if not plugins_root.is_dir():
         return []
 
@@ -912,31 +944,64 @@ def discover_plugin_ecosystem(
         for child in children:
             if not child.is_dir():
                 continue
-            if child.name.startswith(".") or child.name in SKIP_DIRS:
+            # Never descend into uninstalled marketplace catalog folders
+            if child.name.startswith(".") or child.name in SKIP_DIRS or child.name == "marketplaces":
                 continue
             scan_plugin_root(child, depth + 1)
 
-    # 1. Prioritize active installPath targets in installed_plugins.json if present
+    # If installed_plugins.json exists (Claude Code), scan EXCLUSIVELY its active installPaths.
+    # Do NOT fall through to walking plugins_root (which would expose uninstalled marketplaces/ or old cache/).
     installed_manifest = plugins_root / "installed_plugins.json"
     if installed_manifest.is_file():
+        enabled_flags = _load_claude_enabled_plugins(home_dir, project_dir)
+        resolved_cwd = project_dir.resolve() if project_dir is not None else None
         try:
             inst_data = json.loads(
                 installed_manifest.read_text(encoding="utf-8", errors="ignore")
             )
         except (OSError, json.JSONDecodeError):
-            inst_data = {}
-        if isinstance(inst_data, dict):
-            plugins_map = inst_data.get("plugins", inst_data)
-            if isinstance(plugins_map, dict):
-                for val in plugins_map.values():
-                    entries = val if isinstance(val, list) else [val]
-                    for item in entries:
-                        if isinstance(item, dict) and isinstance(item.get("installPath"), str):
-                            ip = Path(os.path.expanduser(item["installPath"]))
-                            if ip.is_dir():
-                                scan_plugin_root(ip, 0)
+            return []
+        if not isinstance(inst_data, dict):
+            return []
+        plugins_map = inst_data.get("plugins", inst_data)
+        if not isinstance(plugins_map, dict):
+            return []
 
-    # 2. Walk remaining nested plugin directories (cache/, marketplaces/, direct plugins)
+        for plug_id, val in plugins_map.items():
+            if isinstance(plug_id, str) and enabled_flags.get(plug_id) is False:
+                continue
+            entries = val if isinstance(val, list) else [val]
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("enabled") is False:
+                    continue
+                # Respect project/local plugin scope when projectPath is set
+                scope = str(item.get("scope", "user")).lower()
+                proj_path_raw = item.get("projectPath")
+                if (
+                    scope in ("project", "local")
+                    and isinstance(proj_path_raw, str)
+                    and proj_path_raw.strip()
+                    and resolved_cwd is not None
+                ):
+                    try:
+                        scoped_proj = Path(
+                            os.path.abspath(os.path.expanduser(proj_path_raw))
+                        ).resolve()
+                        if not _is_same_or_subpath(resolved_cwd, scoped_proj):
+                            continue
+                    except OSError:
+                        continue
+
+                install_path_raw = item.get("installPath")
+                if isinstance(install_path_raw, str) and install_path_raw.strip():
+                    ip = Path(os.path.expanduser(install_path_raw.strip()))
+                    if ip.is_dir():
+                        scan_plugin_root(ip, 0)
+        return results
+
+    # Direct plugin directories without an installed_plugins.json manifest (e.g., ~/.gemini/config/plugins)
     scan_plugin_root(plugins_root, 0)
     return results
 
@@ -1109,7 +1174,11 @@ def collect_custom_paths(
         elif target.is_dir():
             discovered.extend(
                 discover_plugin_ecosystem(
-                    target, skill_label="custom-skill", mcp_label="custom-mcp", max_depth=5
+                    target,
+                    skill_label="custom-skill",
+                    mcp_label="custom-mcp",
+                    max_depth=5,
+                    project_dir=project_dir,
                 )
             )
             tools_json = target / "tools.json"
@@ -1244,8 +1313,8 @@ def score_tool(query_tokens: Sequence[str], tool: Dict[str, Any]) -> float:
 
     avg_score = sum(per_token_scores) / len(query_tokens)
     if len(query_tokens) == 1:
-        # Avoid giving single-word queries an automatic 100% multi-term coverage boost
-        single = avg_score if avg_score >= 0.95 else (avg_score * 0.85)
+        # Preserve exact/synonym hits in name or tags (>= 0.85); damp summary-only/fuzzy single-word hits
+        single = avg_score if avg_score >= 0.85 else (avg_score * 0.80)
         return round(min(1.0, single), 3)
 
     coverage = matched_count / len(query_tokens)
@@ -1422,7 +1491,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 continue
             seen_paths.add(resolved)
             raw_entries.extend(
-                discover_plugin_ecosystem(p_root, skill_label=label, mcp_label="plugin-mcp")
+                discover_plugin_ecosystem(
+                    p_root,
+                    skill_label=label,
+                    mcp_label="plugin-mcp",
+                    home_dir=home_dir,
+                    project_dir=project_dir,
+                )
             )
 
         for schema_dir, label in targets["mcp_schemas"]:

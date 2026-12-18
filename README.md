@@ -5,17 +5,17 @@
 [![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B%20(stdlib%20only)-3776AB.svg)](https://www.python.org/)
 [![Agent Skills Standard](https://img.shields.io/badge/Agent%20Skills-Compatible-10B981.svg)](https://agentskills.io)
 
-**Stop your AI coding agents from reinventing the wheel across projects.**
+**Stop your AI coding agents from reinventing reusable tools and MCP servers across projects.**
 
-`reuse-guard` is an open-standard **Agent Skill** that enforces a deterministic **"Check Local → Search External → Build & Register"** workflow before an AI agent writes a new utility script, CLI wrapper, workflow, or MCP server.
+`reuse-guard` is an open-standard **Agent Skill** that guides coding agents through a structured **"Check Local → Search External → Build & Register"** protocol before creating a new reusable CLI tool, cross-project utility script (`30+` lines), custom MCP server, or Agent Skill.
 
-Instead of bloating the LLM context window with a massive prompt, `reuse-guard` delegates local discovery, external registry lookups, and tool persistence to fast, **zero-dependency Python standard-library scripts**.
+Instead of inflating the prompt with a massive instruction file, `reuse-guard` delegates local discovery, external registry queries, and persistent registration to fast, **zero-dependency Python 3.8+ standard-library scripts**.
 
 ---
 
 ## Quick Install
 
-Install across **Claude Code, Cursor, Antigravity, Gemini CLI, Codex, Windsurf, GitHub Copilot, and OpenCode** with the open `skills` CLI:
+Install across **Claude Code, Cursor, Antigravity, Gemini CLI, Codex, Windsurf, GitHub Copilot, and OpenCode** using the open `skills` CLI:
 
 ```bash
 npx skills add GersonAAM/My-Skill
@@ -28,14 +28,24 @@ npx skills add GersonAAM/My-Skill -g
 ```
 
 <details>
-<summary><strong>Manual Installation (Git Clone / Symlink)</strong></summary>
+<summary><strong>Manual Installation (Per Agent)</strong></summary>
 
-Clone the repository and copy (or symlink) `skills/reuse-guard` into your agent's skills folder:
+Clone the repository and copy (or symlink) `skills/reuse-guard` into your agent's skills directory:
 
 ```bash
 git clone https://github.com/GersonAAM/My-Skill.git
-mkdir -p ~/.agents/skills
-cp -R My-Skill/skills/reuse-guard ~/.agents/skills/reuse-guard
+
+# Claude Code
+mkdir -p ~/.claude/skills && cp -R My-Skill/skills/reuse-guard ~/.claude/skills/reuse-guard
+
+# Cursor
+mkdir -p ~/.cursor/skills && cp -R My-Skill/skills/reuse-guard ~/.cursor/skills/reuse-guard
+
+# OpenAI Codex CLI
+mkdir -p ~/.codex/skills && cp -R My-Skill/skills/reuse-guard ~/.codex/skills/reuse-guard
+
+# Google Antigravity / Gemini CLI / Windsurf / Universal .agents
+mkdir -p ~/.agents/skills && cp -R My-Skill/skills/reuse-guard ~/.agents/skills/reuse-guard
 ```
 </details>
 
@@ -43,32 +53,35 @@ cp -R My-Skill/skills/reuse-guard ~/.agents/skills/reuse-guard
 
 ## Why `reuse-guard`?
 
-AI coding assistants have zero cross-project memory of the scripts and MCP servers you already built or configured two months ago:
-1. **Silent Duplication:** You ask for a YouTube transcript helper in Project B, forgetting you already built `yt-transcript` in Project A.
-2. **Missed Ecosystem Tools:** Agents write fragile 400-line scrapers from scratch when a mature, MIT-licensed MCP server or skill already exists.
-3. **Context Bloat:** Dumping full MCP configs or verbose search logs into the prompt wastes tokens and risks leaking `env` secrets.
+AI coding assistants lack persistent cross-project memory of the scripts, skills, and MCP servers you already built or configured:
+1. **Silent Duplication:** You ask for a YouTube transcript utility in Project B, forgetting you already built `yt-transcript` in Project A.
+2. **Missed Ecosystem Tools:** Agents write fragile 400-line integrations from scratch when a permissively licensed MCP server or skill already exists.
+3. **Token Waste & Secret Risk:** Broad skills trigger on trivial edits, and naive config scanners leak tokens stored in MCP `args`, URLs, or `env` blocks.
 
-### Key Technical Highlights
+### Technical Design Highlights
 
-- **Real Read-Only Auto-Discovery (`scan_local.py`):** Doesn't rely solely on `~/.agent-registry/tools.json`. Automatically inspects workspace and user MCP configs (`.mcp.json`, `mcp_config.json`, `~/.claude.json`, `~/.cursor/mcp.json`, Windsurf, Antigravity/Gemini MCP directories) and installed `SKILL.md` directories—**without ever reading or exposing `env` API keys or URL tokens**.
-- **Zero External Dependencies:** Pure Python 3.8+ standard library (`json`, `pathlib`, `argparse`, `subprocess`, `difflib`, `unicodedata`, `tempfile`). Works out of the box on Linux, macOS, and Windows with no `venv` or `pip install`.
-- **Tolerant Bilingual & Fuzzy Search:** Built-in accent folding, English/Spanish technical concept clusters, and `difflib` fuzzy matching. A query for `"subtítulos youtube"` automatically matches a tool registered as `yt-transcript` (`score >= 0.85`) without embeddings or vector databases.
-- **Compact LLM Output:** Returns only the top 5 matches in minimal JSON (or a compact table) to keep token consumption minimal.
-- **Mandatory Security Gate:** Never auto-installs third-party packages, skills, or MCP servers. Presents license, activity, and permissions via a deterministic rubric (`REUSE` / `FORK` / `BUILD`) and waits for explicit user confirmation.
+- **Cross-Platform Read-Only Auto-Discovery (`scan_local.py`):** Scans `~/.agent-registry/tools.json` (failing loudly with `exit 2` if corrupt so duplicates aren't built by mistake) alongside real OS-native configs on **Linux, macOS, and Windows**:
+  - Workspace & global MCP configs: `.mcp.json`, `~/.claude.json` (strictly scoped to the active project path), Claude Code plugins (`~/.claude/plugins`), Claude Desktop, Cursor, VS Code (`mcp.json`), Windsurf, OpenAI Codex (`config.toml`), and Antigravity/Gemini MCP directories.
+  - Installed `SKILL.md` directories across workspace, user, and plugin trees, plus custom `AGENT_REGISTRY_PATHS`.
+- **Allowlist Secret Redaction:** Never reads `env` or `headers`. Strips `userinfo` (`user:pass@`), path tokens, `?query`, and `#fragment` from remote MCP URLs (keeping only `scheme://host[:port]`), and only records verified package/script basenames from `args` so positional API keys (`node server.js sk-live-...`) can never leak.
+- **Zero External Dependencies (True Python 3.8+):** Pure standard library (`argparse`, `difflib`, `json`, `pathlib`, `subprocess`, `tempfile`, `unicodedata`, `urllib.parse`, plus `fcntl`/`msvcrt` file locking). No `venv` or `pip install`.
+- **High-Precision Bilingual & Typo-Tolerant Retrieval:** Coherent English/Spanish stemming, curated synonym clusters, and `difflib` typo tolerance match `"subtítulos youtube"` to `yt-transcript` without false positives on broad terms like `"media server"`.
+- **No Unpinned `npx -y` Execution:** `search_external.py` invokes locally installed `skills` (`npx --no-install skills find`) by default and queries `gh search repos` by relevance using actual commit dates (`pushedAt`). Third-party installation always requires explicit user approval via the **Security Gate**.
+- **Concurrency-Safe Registry (`register_tool.py`):** Protects the full read-modify-write cycle with an exclusive cross-process file lock + atomic `os.replace()`, supports partial tag/metadata updates without clobbering `origin` or `kind`, and resolves relative local paths unambiguously.
 
 ---
 
 ## How the 4-Phase Protocol Works
 
 ```text
-User asks for a new script / integration / MCP server
+User requests a new reusable CLI / script (30+ LOC) / skill / MCP server
                       │
                       ▼
      ┌────────────────────────────────┐
-     │ Phase 1: Local Deduplication   │──── Match >= 80% ───▶ Reuse / Extend Local Tool
-     │ (scan_local.py)                │
+     │ Phase 1: Local Deduplication   │──── Functional fit >= 80% ──▶ Reuse / Extend Local Tool
+     │ (scan_local.py + runtime tools)│
      └───────────────┬────────────────┘
-                     │ No match
+                     │ No viable local match
                      ▼
      ┌────────────────────────────────┐
      │ Phase 2: External Discovery    │──── REUSE / FORK ───▶ Security Gate (User Approval)
@@ -84,11 +97,13 @@ User asks for a new script / integration / MCP server
                      ▼                                              ▼
      ┌────────────────────────────────────────────────────────────────┐
      │ Phase 4: Persist to Global Registry (register_tool.py)         │
-     │ Atomic update to ~/.agent-registry/tools.json for next time    │
+     │ Locked + atomic update to ~/.agent-registry/tools.json         │
      └────────────────────────────────────────────────────────────────┘
 ```
 
-> **Smart Guardrails:** `reuse-guard` explicitly skips app-specific business logic, quick bug fixes, and trivial one-off helpers (`< ~30` lines) so it never slows down everyday coding.
+### Known Scope & Limitations
+- **Trigger Guardrails:** Embedded directly in `SKILL.md`'s frontmatter `description` so agents do **not** activate `reuse-guard` when starting normal app projects, writing business logic, fixing bugs, or writing small `< 30`-line helpers.
+- **Cloud-Hosted SaaS Connectors:** Remote account-level connectors (e.g., `claude.ai` web connectors for Gmail, Google Drive, or Notion) are managed server-side and do not exist in local files on disk; `SKILL.md` instructs the agent to check its active runtime tool declarations alongside `scan_local.py`.
 
 ---
 
@@ -100,14 +115,14 @@ My-Skill/
 ├── LICENSE                                # MIT License
 ├── skills/
 │   └── reuse-guard/
-│       ├── SKILL.md                       # Activation trigger + 4-phase protocol
+│       ├── SKILL.md                       # Narrow frontmatter trigger + 4-phase protocol
 │       ├── references/
-│       │   ├── registry-schema.md         # JSON schema v1 for ~/.agent-registry/tools.json
-│       │   └── decision-matrix.md         # REUSE / FORK / BUILD rubric & Security Gate
+│       │   ├── registry-schema.md         # JSON schema v1, locking & partial upsert rules
+│       │   └── decision-matrix.md         # Functional fit rubric & Security Gate checklist
 │       └── scripts/
-│           ├── scan_local.py              # Read-only local registry, MCP, and skill scanner
-│           ├── search_external.py         # Wrapper over `npx skills find` & `gh search repos`
-│           └── register_tool.py           # Atomic upsert/list/remove for tools.json
+│           ├── scan_local.py              # Cross-OS read-only local registry/MCP/skill scanner
+│           ├── search_external.py         # Read-only wrapper over local `skills` & `gh` CLIs
+│           └── register_tool.py           # Locked atomic upsert/list/remove for tools.json
 └── tests/
     └── test_reuse_guard.py                # Zero-dependency unittest suite
 ```
@@ -116,37 +131,41 @@ My-Skill/
 
 ## CLI Scripts Reference
 
-You (or your agent) can also run the scripts directly from the terminal:
-
 ### 1. Scan Local Environment (`scan_local.py`)
 
 ```bash
-# Compact JSON output (default for LLMs, top 5 matches)
+# Compact JSON output (default for LLMs, top 5 lexical candidates)
 python3 skills/reuse-guard/scripts/scan_local.py --query "youtube subtitles"
 
-# Human-readable table output
+# Human-readable table output (bilingual query example)
 python3 skills/reuse-guard/scripts/scan_local.py --query "subtítulos youtube" --format table
 
 # Audit every discovered tool, skill, and MCP server on your machine
 python3 skills/reuse-guard/scripts/scan_local.py --list-all --format table
 ```
 
-### 2. Search External Registries (`search_external.py`)
+### 2. Search External Ecosystems (`search_external.py`)
 
 ```bash
-# Searches `npx skills find` and `gh search repos` (excludes archived repos)
+# Queries local `skills` CLI (--no-install) and `gh search repos` (relevance + pushedAt)
 python3 skills/reuse-guard/scripts/search_external.py --query "mcp postgres" --format table
 ```
 
-### 3. Register a Reusable Tool (`register_tool.py`)
+### 3. Register or Update a Reusable Tool (`register_tool.py`)
 
 ```bash
+# Create a new entry (relative local paths resolve to absolute; use gh:owner/repo or https:// for remote)
 python3 skills/reuse-guard/scripts/register_tool.py \
   --name "yt-transcript" \
   --kind "mcp" \
   --path "~/.agent-registry/tools/yt-transcript" \
   --tags "youtube,transcript,subtitles,subtitulos" \
   --summary "Fetches and cleans YouTube video transcripts with timestamps"
+
+# Partial update: append new tags without repeating --kind, --path, or --summary
+python3 skills/reuse-guard/scripts/register_tool.py \
+  --name "yt-transcript" \
+  --tags "chapters,captions"
 ```
 
 ### Environment Variables
@@ -155,31 +174,20 @@ python3 skills/reuse-guard/scripts/register_tool.py \
 | :--- | :--- | :--- |
 | `AGENT_REGISTRY_HOME` | `~/.agent-registry` | Base folder for `tools.json` and shared `tools/<name>/` directories. |
 | `AGENT_REGISTRY_FILE` | `~/.agent-registry/tools.json` | Override exact path to the JSON registry file. |
-| `AGENT_REGISTRY_PATHS` | *(unset)* | Extra directories or JSON config files to scan (`:`-separated on Unix, `;` on Windows). |
-
----
-
-## Compatibility
-
-Follows the open [Agent Skills](https://agentskills.io) `skills/<skill-name>/SKILL.md` directory convention and works with:
-
-- **Claude Code** (`.claude/skills/` & `~/.claude.json`)
-- **Cursor** (`.cursor/skills/` & `.cursor/mcp.json`)
-- **Google Antigravity & Gemini CLI** (`.agents/skills/` & `~/.gemini/`)
-- **OpenAI Codex CLI** (`~/.codex/skills/`)
-- **Windsurf / GitHub Copilot / Cline / OpenCode** (`.agents/skills/`)
+| `AGENT_REGISTRY_PATHS` | *(unset)* | Extra directories, JSON configs, or TOML files to scan (`:` on Unix, `;` on Windows). |
 
 ---
 
 ## Resumen en Español
 
-`reuse-guard` evita que tus agentes de IA reescriban desde cero scripts, integraciones o servidores MCP que ya tienes instalados localmente o que ya existen en la comunidad:
+`reuse-guard` evita que tus agentes de IA reescriban desde cero herramientas CLI, scripts reutilizables (`30+` líneas), skills o servidores MCP que ya tienes configurados localmente o que ya existen en la comunidad:
 
-1. **Fase 1 (`scan_local.py`):** Auto-descubre en modo solo-lectura tus herramientas en `~/.agent-registry/tools.json`, tus servidores MCP locales (`.mcp.json`, `~/.claude.json`, Cursor, Antigravity, etc., **sin leer ni exponer tokens o variables `env`**) y tus `SKILL.md` instaladas. Incluye búsqueda tolerante a acentos, errores tipográficos (`difflib`) y sinónimos técnicos inglés/español.
-2. **Fase 2 (`search_external.py` + `decision-matrix.md`):** Busca en `npx skills find` y `gh search repos`, evaluando licencia, mantenimiento y seguridad para recomendar **REUSE**, **FORK** o **BUILD**, exigiendo aprobación explícita del usuario antes de instalar código externo.
-3. **Fase 3 y 4 (`register_tool.py`):** Si se construye o instala una herramienta reutilizable, se guarda en `~/.agent-registry/tools/<nombre>/` y se registra de forma atómica en `~/.agent-registry/tools.json` para futuros proyectos.
+1. **Activación acotada desde el frontmatter:** La `description` excluye explícitamente inicio de proyectos normales, lógica de negocio propia de la app, corrección de bugs y helpers menores a 30 líneas para no gastar tokens innecesarios.
+2. **Fase 1 (`scan_local.py`):** Descubre en modo solo-lectura `~/.agent-registry/tools.json` (fallando explícitamente si el JSON está corrupto), servidores MCP multiplataforma (`.mcp.json`, `~/.claude.json` filtrado al proyecto actual, plugins de Claude Code, Claude Desktop, Cursor, VS Code, Windsurf, `config.toml` de Codex y Antigravity/Gemini) y directorios `SKILL.md`—con **sanitización por lista blanca** para jamás filtrar secretos en `env`, argumentos posicionales ni URLs.
+3. **Fase 2 (`search_external.py` + `decision-matrix.md`):** Consulta `skills` local (`--no-install`, sin descargas `npx -y` sin fijar) y `gh search repos` (usando relevancia y `pushedAt` real), evaluando cobertura funcional y bloqueadores antes de pedir confirmación explícita en el **Security Gate**.
+4. **Fases 3 y 4 (`register_tool.py`):** Registra herramientas en `~/.agent-registry/tools.json` con bloqueo exclusivo entre procesos (`.tools.json.lock`) + escritura atómica (`os.replace`) y soporte de actualizaciones parciales seguras.
 
-### Ejecutar pruebas locales
+### Ejecutar pruebas
 
 ```bash
 python3 -m unittest discover -s tests -v

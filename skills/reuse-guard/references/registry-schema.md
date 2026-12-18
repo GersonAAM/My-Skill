@@ -6,6 +6,8 @@
 
 - **Default Registry File:** `~/.agent-registry/tools.json`
   - Override via environment variable `AGENT_REGISTRY_FILE` or CLI flag `--registry <path>`.
+- **Lock File:** `~/.agent-registry/.tools.json.lock`
+  - Used automatically by `register_tool.py` for cross-process exclusive locking (`fcntl` on Unix/macOS, `msvcrt` on Windows).
 - **Recommended Shared Tool Directory:** `~/.agent-registry/tools/<tool-name>/`
   - Override base directory via `AGENT_REGISTRY_HOME` (defaults to `~/.agent-registry`).
 - **Additional Auto-Discovery Paths:** Set `AGENT_REGISTRY_PATHS` to an OS-delimited list of directories or config files (`:` on Linux/macOS, `;` on Windows).
@@ -27,8 +29,8 @@
       "tags": [
         "captions",
         "subtitles",
+        "subtitulos",
         "transcript",
-        "video",
         "youtube"
       ],
       "origin": "built",
@@ -48,26 +50,27 @@
 | :--- | :--- | :--- | :--- |
 | `schema_version` | `integer` | Yes | Always `1` for this specification. |
 | `updated_at` | `string` | Yes | ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) of the last write. |
-| `tools` | `array<Tool>` | Yes | Sorted list of registered tool entries, keyed uniquely by `name`. |
+| `tools` | `array<Tool>` | Yes | Sorted list of registered tool entries, keyed uniquely by normalized `name`. |
 
 ### `Tool` Entry Object
 
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `name` | `string` | Yes | Normalized lowercase slug (`^[a-z0-9][a-z0-9._-]*$`), unique across the registry. |
-| `kind` | `string` | Yes | One of: `mcp`, `skill`, `script`, `cli`, `workflow`. |
-| `path` | `string` | Yes | Absolute local path (expanded from `~` if local) or canonical repository/package identifier (`owner/repo`). |
-| `summary` | `string` | Yes | Concise single-line description (max ~160 chars) focused on **what capability or problem it solves**. |
-| `tags` | `array<string>` | Yes | Deduplicated, sorted, accent-folded lowercase keywords describing domain, inputs, and synonyms. |
-| `origin` | `string` | No | `"built"` (authored locally, default), `"installed"` (third-party), or `"forked"` (adapted from upstream). |
-| `usage` | `string` | No | Optional short invocation command or config snippet. |
+| `name` | `string` | Yes | Normalized lowercase slug (`^[a-z0-9][a-z0-9._-]*$`), matched case-insensitively on update/remove. |
+| `kind` | `string` | On create | One of: `mcp`, `skill`, `script`, `cli`, `workflow`. Optional on partial update (preserved). |
+| `path` | `string` | On create | Local path (automatically resolved to absolute) or explicit URI (`https://...`, `gh:owner/repo`, `npm:pkg`). |
+| `summary` | `string` | On create | Concise single-line description (max 200 chars) of **what problem it solves**. Optional on partial update. |
+| `tags` | `array<string>` | Yes | Deduplicated, sorted, accent-folded lowercase keywords (merged on update unless `--replace-tags` is set). |
+| `origin` | `string` | No | `"built"` (default on create), `"installed"`, or `"forked"`. Preserved automatically on partial updates. |
+| `usage` | `string` | No | Optional short invocation command or config hint (must never contain secrets). |
 | `created_at` | `string` | Yes | ISO-8601 UTC timestamp when first registered. |
 | `updated_at` | `string` | Yes | ISO-8601 UTC timestamp when last updated. |
 
 ---
 
-## Integrity & Security Rules
+## Integrity, Concurrency & Security Guarantees
 
-1. **Atomic Updates:** Writers (`register_tool.py`) MUST write to a sibling temporary file in the same directory and use `os.replace()` so concurrent agent sessions cannot corrupt `tools.json`.
-2. **No Secrets:** Never store API keys, bearer tokens, passwords, or raw environment variable values in `tools.json` or `usage`.
-3. **Read-Only Auto-Discovery:** `scan_local.py` merges entries from `tools.json` in memory with read-only discoveries from local MCP configurations (`.mcp.json`, `~/.claude.json`, `~/.cursor/mcp.json`, etc.) and local `SKILL.md` directories without modifying external config files or exposing MCP `env` values.
+1. **Cross-Process Lock + Atomic Replace:** `register_tool.py` acquires an exclusive lock on `.tools.json.lock` across the entire **read → modify → write** cycle, then writes to a sibling temporary file with `os.fsync()` + `os.replace()`. Concurrent agents never overwrite each other's registrations.
+2. **Safe Partial Upserts:** Updating an existing tool (e.g., adding tags via `--name yt-transcript --tags "chapters"`) preserves `origin`, `kind`, `path`, `summary`, and `usage` unless explicitly changed, and emits `"warnings"` if `kind` or `path` is mutated.
+3. **Fail-Loud Corruption Detection:** If `tools.json` exists on disk but contains invalid JSON or a broken schema, `scan_local.py` exits with code `2` and emits `registry_error` rather than silently pretending zero tools exist.
+4. **Zero Secret Exposure:** Never store API keys, tokens, or credentials in `tools.json`. During read-only auto-discovery of external MCP configs, `scan_local.py` never reads `env` or `headers`, strips `userinfo`/`path`/`query`/`fragment` from URLs (keeping only `scheme://host[:port]`), and uses a strict package/script allowlist for command arguments so positional tokens cannot leak.

@@ -123,7 +123,7 @@ class ReuseGuardTestSuite(unittest.TestCase):
                     ],
                 },
                 "authed-sse": {
-                    "url": "https://admin:PASSW0RD_123@mcp.example.com:8443/hooks/T00/SECRET_PATH_TOK/sse?api_key=QUERY_SEC#token=FRAG_SEC"
+                    "url": "https://urluser_sec_99:PASSW0RD_123@mcp.example.com:8443/hooks/T00/SECRET_PATH_TOK/sse?api_key=QUERY_SEC#token=FRAG_SEC"
                 },
             }
         }
@@ -151,7 +151,7 @@ class ReuseGuardTestSuite(unittest.TestCase):
             "sk-env-SECRET999",
             "xoxb-POS-SECRET-777",
             "FLAG_SECRET_888",
-            "admin",
+            "urluser_sec_99",
             "PASSW0RD_123",
             "SECRET_PATH_TOK",
             "QUERY_SEC",

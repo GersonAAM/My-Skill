@@ -280,17 +280,17 @@ def expand_token(token: str) -> Set[str]:
 
 def resolve_registry_file(explicit_registry: Optional[str] = None) -> Path:
     if explicit_registry:
-        return Path(os.path.expanduser(explicit_registry)).resolve()
+        return Path(os.path.abspath(os.path.expanduser(explicit_registry))).resolve()
     env_file = os.environ.get("AGENT_REGISTRY_FILE", "").strip()
     if env_file:
-        return Path(os.path.expanduser(env_file)).resolve()
+        return Path(os.path.abspath(os.path.expanduser(env_file))).resolve()
     env_home = os.environ.get("AGENT_REGISTRY_HOME", "").strip()
     base = (
-        Path(os.path.expanduser(env_home))
+        Path(os.path.abspath(os.path.expanduser(env_home)))
         if env_home
         else Path.home() / ".agent-registry"
     )
-    return (base / "tools.json").resolve()
+    return Path(os.path.abspath(str(base / "tools.json"))).resolve()
 
 
 def parse_frontmatter(markdown_text: str) -> Dict[str, str]:
@@ -1366,7 +1366,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error("Provide --query '<keywords>' or pass --list-all.")
 
     registry_file = resolve_registry_file(args.registry)
-    project_dir = Path(os.path.expanduser(args.project_dir)).resolve()
+    project_dir = Path(os.path.abspath(os.path.expanduser(args.project_dir))).resolve()
     raw_entries: List[Dict[str, Any]] = []
     warnings: List[str] = []
 

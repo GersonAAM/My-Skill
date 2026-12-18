@@ -86,23 +86,23 @@ def normalize_path_or_ref(raw_path: str) -> str:
         raise ValueError("Path or external reference cannot be empty.")
     if EXTERNAL_REF_PATTERN.match(value):
         return value
-    expanded = Path(os.path.expanduser(value))
-    return str(expanded.resolve())
+    abs_expanded = os.path.abspath(os.path.expanduser(value))
+    return str(Path(abs_expanded).resolve())
 
 
 def resolve_registry_path(explicit_path: Optional[str] = None) -> Path:
     if explicit_path:
-        return Path(os.path.expanduser(explicit_path)).resolve()
+        return Path(os.path.abspath(os.path.expanduser(explicit_path))).resolve()
     env_file = os.environ.get("AGENT_REGISTRY_FILE", "").strip()
     if env_file:
-        return Path(os.path.expanduser(env_file)).resolve()
+        return Path(os.path.abspath(os.path.expanduser(env_file))).resolve()
     env_home = os.environ.get("AGENT_REGISTRY_HOME", "").strip()
     base_dir = (
-        Path(os.path.expanduser(env_home))
+        Path(os.path.abspath(os.path.expanduser(env_home)))
         if env_home
         else Path.home() / ".agent-registry"
     )
-    return (base_dir / "tools.json").resolve()
+    return Path(os.path.abspath(str(base_dir / "tools.json"))).resolve()
 
 
 @contextmanager

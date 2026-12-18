@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Python ${{ matrix.python-version }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.9", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Validate SKILL.md frontmatter
+        shell: bash
+        run: |
+          python -c "
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, 'skills/reuse-guard/scripts')
+          import scan_local
+          meta = scan_local.parse_frontmatter(Path('skills/reuse-guard/SKILL.md').read_text(encoding='utf-8'))
+          assert meta.get('name') == 'reuse-guard', f'Invalid skill name: {meta}'
+          assert len(meta.get('description', '')) > 40, 'Description too short'
+          print('SKILL.md frontmatter OK:', meta['name'])
+          "
+
+      - name: Run zero-dependency test suite
+        run: python -m unittest discover -s tests -v

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Optional Phase 2 wrapper over `npx skills find` and `gh search repos`.
+"""Optional Phase 2 wrapper over local `skills` CLI and `gh search repos`.
 
 Zero external dependencies (Python 3.8+ standard library only).
-Strips ANSI escape codes, filters archived repositories, never auto-installs anything,
-and emits a compact LLM-ready summary for the Phase 2 Decision Matrix & Security Gate.
+By default, NEVER downloads or executes unpinned npm packages (`npx --no-install`).
+Uses GitHub `pushedAt` (actual commit activity) and relevance ranking by default,
+filters archived repositories, strips ANSI codes, and emits compact JSON or tables.
 """
 
 from __future__ import annotations
@@ -15,9 +16,20 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+# GitHub owners cannot contain dots or underscores: alphanumeric + internal hyphens only.
+SKILL_ID_RE = re.compile(
+    r"(?:^|[\s`\"'(])"
+    r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
+    r"/[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
+    r"(?:@[A-Za-z0-9][A-Za-z0-9._-]{0,63})?)"
+    r"(?=$|[\s`\"'),:;])"
+)
+
+TupleResult = Tuple[int, str, str]
 
 
 def strip_ansi(text: str) -> str:
@@ -48,56 +60,105 @@ def run_cmd(cmd: List[str], timeout_sec: int) -> TupleResult:
         return 127, "", str(exc)
 
 
-TupleResult = tuple[int, str, str]
-
-
-def search_npx_skills(query: str, limit: int, timeout_sec: int) -> Dict[str, Any]:
-    npx_bin = shutil.which("npx")
-    if not npx_bin:
-        return {"available": False, "reason": "npx not found in PATH", "results": []}
-
-    code, stdout, stderr = run_cmd(
-        [npx_bin, "--yes", "skills", "find", query], timeout_sec=timeout_sec
-    )
-    if code != 0:
-        msg = " ".join(stderr.strip().split())[:160] or f"exit code {code}"
-        return {"available": True, "error": msg, "results": []}
-
+def parse_skills_find_output(stdout: str, limit: int) -> List[Dict[str, str]]:
+    """Extract `<owner>/<repo>(@<skill>)?` entries without misparsing URLs like https://skills.sh/..."""
     results: List[Dict[str, str]] = []
     seen = set()
-    lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
-    for idx, line in enumerate(lines):
-        # Match patterns like `owner/repo@skill` or `npx skills add owner/repo` or URLs
-        repo_match = re.search(
-            r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:@[A-Za-z0-9_.-]+)?)", line
-        )
-        if not repo_match:
+    clean_lines = [ln.strip() for ln in strip_ansi(stdout).splitlines() if ln.strip()]
+
+    for idx, line in enumerate(clean_lines):
+        urls_in_line = URL_RE.findall(line)
+        line_without_urls = URL_RE.sub(" ", line)
+        match = SKILL_ID_RE.search(line_without_urls)
+        if not match:
             continue
-        identifier = repo_match.group(1)
-        if identifier.lower() in ("skills.sh/docs", "github.com/vercel-labs") or identifier in seen:
+        identifier = match.group(1).rstrip(".")
+        owner = identifier.split("/", 1)[0].lower()
+        if owner in ("http", "https", "npx", "npm", "pnpm", "yarn"):
             continue
-        if identifier.startswith(("http/", "https/")):
+        if identifier.lower() == "vercel-labs/skills" or identifier in seen:
             continue
         seen.add(identifier)
-        context = line
-        if idx + 1 < len(lines) and not re.search(r"https?://|npx skills", lines[idx + 1]):
-            context = f"{line} — {lines[idx + 1]}"
-        results.append(
-            {
-                "id": identifier,
-                "summary": " ".join(context.split())[:160],
-            }
-        )
+
+        summary_parts: List[str] = []
+        remainder = line_without_urls.replace(identifier, " ").strip(" -─│└├•*>:")
+        remainder = re.sub(r"\bnpx\s+skills\s+add\b", "", remainder).strip()
+        if remainder:
+            summary_parts.append(remainder)
+
+        if idx + 1 < len(clean_lines):
+            next_line = clean_lines[idx + 1]
+            next_no_urls = URL_RE.sub(" ", next_line).strip()
+            if (
+                next_no_urls
+                and not SKILL_ID_RE.search(next_no_urls)
+                and "npx skills" not in next_no_urls.lower()
+            ):
+                summary_parts.append(next_no_urls.strip(" -─│└├•"))
+            elif not urls_in_line:
+                urls_in_line = URL_RE.findall(next_line)
+
+        entry: Dict[str, str] = {
+            "id": identifier,
+            "summary": " ".join(" — ".join(summary_parts).split())[:160]
+            or f"Agent skill package {identifier}",
+        }
+        if urls_in_line:
+            entry["url"] = urls_in_line[0].rstrip(".,;)")
+        results.append(entry)
         if len(results) >= limit:
             break
 
-    return {"available": True, "results": results}
+    return results
+
+
+def search_skills_registry(
+    query: str,
+    limit: int,
+    timeout_sec: int,
+    allow_npx_dl: bool = False,
+) -> Dict[str, Any]:
+    skills_bin = shutil.which("skills")
+    if skills_bin:
+        cmd = [skills_bin, "find", query]
+    else:
+        npx_bin = shutil.which("npx")
+        if not npx_bin:
+            return {
+                "available": False,
+                "reason": "neither 'skills' nor 'npx' found in PATH",
+                "results": [],
+            }
+        if allow_npx_dl:
+            cmd = [npx_bin, "--yes", "skills", "find", query]
+        else:
+            cmd = [npx_bin, "--no-install", "skills", "find", query]
+
+    code, stdout, stderr = run_cmd(cmd, timeout_sec=timeout_sec)
+    if code != 0:
+        if not skills_bin and not allow_npx_dl:
+            return {
+                "available": False,
+                "reason": (
+                    "local 'skills' CLI is not installed (run 'npm i -g skills' "
+                    "or pass --allow-npx-dl after user approval)"
+                ),
+                "results": [],
+            }
+        msg = " ".join(stderr.strip().split())[:160] or f"exit code {code}"
+        return {"available": True, "error": msg, "results": []}
+
+    return {
+        "available": True,
+        "results": parse_skills_find_output(stdout, limit=limit),
+    }
 
 
 def search_github_repos(
     query: str,
     limit: int,
     timeout_sec: int,
+    sort_by: str = "best-match",
     include_archived: bool = False,
 ) -> Dict[str, Any]:
     gh_bin = shutil.which("gh")
@@ -110,13 +171,14 @@ def search_github_repos(
         "search",
         "repos",
         query,
-        "--sort",
-        "stars",
         "--limit",
         str(fetch_limit),
         "--json",
-        "fullName,description,updatedAt,licenseInfo,stargazersCount,url,isArchived",
+        "fullName,description,pushedAt,licenseInfo,stargazersCount,url,isArchived",
     ]
+    if sort_by in ("stars", "updated"):
+        cmd.extend(["--sort", sort_by])
+
     code, stdout, stderr = run_cmd(cmd, timeout_sec=timeout_sec)
     if code != 0:
         msg = " ".join(stderr.strip().split())[:180] or f"exit code {code}"
@@ -139,14 +201,14 @@ def search_github_repos(
             license_key = str(
                 lic_obj.get("spdxId") or lic_obj.get("key") or lic_obj.get("name") or "NONE"
             )
-        updated_raw = str(item.get("updatedAt", ""))
-        updated_date = updated_raw[:10] if len(updated_raw) >= 10 else updated_raw
+        pushed_raw = str(item.get("pushedAt", ""))
+        pushed_date = pushed_raw[:10] if len(pushed_raw) >= 10 else pushed_raw
         repos.append(
             {
                 "repo": item.get("fullName", ""),
                 "stars": int(item.get("stargazersCount", 0) or 0),
                 "license": license_key,
-                "updated": updated_date,
+                "pushed": pushed_date,
                 "url": item.get("url", ""),
                 "description": " ".join(str(item.get("description") or "").split())[:140],
             }
@@ -154,7 +216,7 @@ def search_github_repos(
         if len(repos) >= limit:
             break
 
-    return {"available": True, "results": repos}
+    return {"available": True, "sort": sort_by, "results": repos}
 
 
 def format_table(payload: Dict[str, Any]) -> str:
@@ -162,7 +224,7 @@ def format_table(payload: Dict[str, Any]) -> str:
     skills_block = payload.get("skills", {})
     gh_block = payload.get("github", {})
 
-    lines.append("\n[1] Agent Skills Registry (npx skills find)")
+    lines.append("\n[1] Agent Skills Registry (local skills CLI)")
     if not skills_block.get("available"):
         lines.append(f"  Skipped: {skills_block.get('reason', 'unavailable')}")
     elif skills_block.get("error"):
@@ -171,7 +233,8 @@ def format_table(payload: Dict[str, Any]) -> str:
         lines.append("  No matching skills found.")
     else:
         for item in skills_block["results"]:
-            lines.append(f"  - {item['id']}: {item['summary']}")
+            url_hint = f" ({item['url']})" if item.get("url") else ""
+            lines.append(f"  - {item['id']}{url_hint}: {item['summary']}")
 
     lines.append("\n[2] GitHub Repositories (gh search repos)")
     if not gh_block.get("available"):
@@ -181,11 +244,11 @@ def format_table(payload: Dict[str, Any]) -> str:
     elif not gh_block.get("results"):
         lines.append("  No matching repositories found.")
     else:
-        lines.append(f"  {'STARS':<7} {'LICENSE':<12} {'UPDATED':<11} {'REPO':<30} DESCRIPTION")
+        lines.append(f"  {'STARS':<7} {'LICENSE':<12} {'LAST_PUSH':<11} {'REPO':<30} DESCRIPTION")
         lines.append("  " + "-" * 86)
         for repo in gh_block["results"]:
             lines.append(
-                f"  {repo['stars']:<7} {repo['license'][:11]:<12} {repo['updated']:<11} "
+                f"  {repo['stars']:<7} {repo['license'][:11]:<12} {repo['pushed']:<11} "
                 f"{repo['repo'][:29]:<30} {repo['description'][:42]}"
             )
 
@@ -197,7 +260,7 @@ def format_table(payload: Dict[str, Any]) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Search external skill registries and GitHub repositories (read-only)."
+        description="Query external skill registries and GitHub repositories without installing packages."
     )
     parser.add_argument(
         "--query",
@@ -212,15 +275,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum results per ecosystem (default: 6)",
     )
     parser.add_argument(
+        "--sort",
+        choices=("best-match", "updated", "stars"),
+        default="best-match",
+        help="GitHub repository sort order (default: best-match relevance)",
+    )
+    parser.add_argument(
         "--timeout",
         type=int,
         default=15,
         help="Subprocess timeout in seconds per tool (default: 15)",
     )
     parser.add_argument(
+        "--allow-npx-dl",
+        action="store_true",
+        help="Allow `npx --yes skills` network download if `skills` is not installed locally (requires user approval)",
+    )
+    parser.add_argument(
         "--skip-skills",
         action="store_true",
-        help="Skip `npx skills find` query",
+        help="Skip `skills find` query",
     )
     parser.add_argument(
         "--skip-github",
@@ -241,7 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: List[str] | None = None) -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     limit = max(1, min(args.limit, 15))
@@ -249,7 +323,12 @@ def main(argv: List[str] | None = None) -> int:
     skills_res = (
         {"available": False, "reason": "skipped by flag", "results": []}
         if args.skip_skills
-        else search_npx_skills(args.query, limit=limit, timeout_sec=args.timeout)
+        else search_skills_registry(
+            args.query,
+            limit=limit,
+            timeout_sec=args.timeout,
+            allow_npx_dl=args.allow_npx_dl,
+        )
     )
     gh_res = (
         {"available": False, "reason": "skipped by flag", "results": []}
@@ -258,6 +337,7 @@ def main(argv: List[str] | None = None) -> int:
             args.query,
             limit=limit,
             timeout_sec=args.timeout,
+            sort_by=args.sort,
             include_archived=args.include_archived,
         )
     )

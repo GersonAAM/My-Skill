@@ -24,15 +24,15 @@ jobs:
             python-version: "3.9"
           - os: windows-latest
             python-version: "3.12"
-          - os: macos-latest
+          - os: macos-15
             python-version: "3.12"
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 

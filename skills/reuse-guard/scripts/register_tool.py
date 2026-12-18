@@ -229,7 +229,18 @@ def _save_registry_atomic_unlocked(registry_path: Path, payload: Dict[str, Any])
             handle.write(serialized)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_name, registry_path)
+        # Retry os.replace briefly for Windows NTFS / Defender transient handle locks (WinError 5/32)
+        last_err: Optional[OSError] = None
+        for attempt in range(30):
+            try:
+                os.replace(tmp_name, registry_path)
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.015 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
     except Exception:
         if os.path.exists(tmp_name):
             try:

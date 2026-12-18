@@ -24,7 +24,7 @@ jobs:
             python-version: "3.9"
           - os: windows-latest
             python-version: "3.12"
-          - os: macos-15
+          - os: macos-15-intel
             python-version: "3.12"
 
     steps:

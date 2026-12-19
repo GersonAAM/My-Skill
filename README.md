@@ -61,7 +61,7 @@ AI coding assistants lack persistent cross-project memory of the scripts, skills
 ### Technical Design Highlights
 
 - **Cross-Platform Read-Only Auto-Discovery (`scan_local.py`):** Scans `~/.agent-registry/tools.json` (failing loudly with `exit 2` if corrupt so duplicates aren't built by mistake) alongside real OS-native configs on **Linux, macOS, and Windows**:
-  - Workspace & global MCP configs: `.mcp.json`, `~/.claude.json` (strictly scoped to the active project path), Claude Code plugins (`~/.claude/plugins`), Claude Desktop, Cursor, VS Code (`mcp.json`), Windsurf, OpenAI Codex (`config.toml`), and Antigravity/Gemini MCP directories.
+  - Workspace & global MCP configs: `.mcp.json`, `~/.claude.json` (strictly scoped to the active project path), Claude Code plugins (`~/.claude/plugins`), Claude Desktop, Cursor, VS Code / VS Code Insiders (`mcp.json`), Windsurf, Zed (`context_servers`), OpenAI Codex (`config.toml`), and Antigravity/Gemini MCP directories.
   - Installed `SKILL.md` directories across workspace, user, and plugin trees, plus custom `AGENT_REGISTRY_PATHS`.
 - **Allowlist Secret Redaction:** Never reads `env` or `headers`. Strips `userinfo` (`user:pass@`), path tokens, `?query`, and `#fragment` from remote MCP URLs (keeping only `scheme://host[:port]`), and only records verified package/script basenames from `args` so positional API keys (`node server.js sk-live-...`) can never leak.
 - **Zero External Dependencies (True Python 3.8+):** Pure standard library (`argparse`, `difflib`, `json`, `pathlib`, `subprocess`, `tempfile`, `unicodedata`, `urllib.parse`, plus `fcntl`/`msvcrt` file locking). No `venv` or `pip install`.
@@ -120,6 +120,7 @@ My-Skill/
 │       │   ├── registry-schema.md         # JSON schema v1, locking & partial upsert rules
 │       │   └── decision-matrix.md         # Functional fit rubric & Security Gate checklist
 │       └── scripts/
+│           ├── _common.py                 # Shared slug/tag/registry/secret helpers
 │           ├── scan_local.py              # Cross-OS read-only local registry/MCP/skill scanner
 │           ├── search_external.py         # Read-only wrapper over local `skills` & `gh` CLIs
 │           └── register_tool.py           # Locked atomic upsert/list/remove for tools.json
@@ -183,7 +184,7 @@ python3 skills/reuse-guard/scripts/register_tool.py \
 `reuse-guard` evita que tus agentes de IA reescriban desde cero herramientas CLI, scripts reutilizables (`30+` líneas), skills o servidores MCP que ya tienes configurados localmente o que ya existen en la comunidad:
 
 1. **Activación acotada desde el frontmatter:** La `description` excluye explícitamente inicio de proyectos normales, lógica de negocio propia de la app, corrección de bugs y helpers menores a 30 líneas para no gastar tokens innecesarios.
-2. **Fase 1 (`scan_local.py`):** Descubre en modo solo-lectura `~/.agent-registry/tools.json` (fallando explícitamente si el JSON está corrupto), servidores MCP multiplataforma (`.mcp.json`, `~/.claude.json` filtrado al proyecto actual, plugins de Claude Code, Claude Desktop, Cursor, VS Code, Windsurf, `config.toml` de Codex y Antigravity/Gemini) y directorios `SKILL.md`—con **sanitización por lista blanca** para jamás filtrar secretos en `env`, argumentos posicionales ni URLs.
+2. **Fase 1 (`scan_local.py`):** Descubre en modo solo-lectura `~/.agent-registry/tools.json` (fallando explícitamente si el JSON está corrupto), servidores MCP multiplataforma (`.mcp.json`, `~/.claude.json` filtrado al proyecto actual, plugins de Claude Code, Claude Desktop, Cursor, VS Code / Insiders, Windsurf, Zed, `config.toml` de Codex y Antigravity/Gemini) y directorios `SKILL.md`—con **sanitización por lista blanca** para jamás filtrar secretos en `env`, argumentos posicionales ni URLs.
 3. **Fase 2 (`search_external.py` + `decision-matrix.md`):** Consulta `skills` local (`--no-install`, sin descargas `npx -y` sin fijar) y `gh search repos` (usando relevancia y `pushedAt` real), evaluando cobertura funcional y bloqueadores antes de pedir confirmación explícita en el **Security Gate**.
 4. **Fases 3 y 4 (`register_tool.py`):** Registra herramientas en `~/.agent-registry/tools.json` con bloqueo exclusivo entre procesos (`.tools.json.lock`) + escritura atómica (`os.replace`) y soporte de actualizaciones parciales seguras.
 

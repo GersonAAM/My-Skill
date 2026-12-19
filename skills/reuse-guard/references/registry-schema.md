@@ -62,7 +62,7 @@
 | `summary` | `string` | On create | Concise single-line description (max 200 chars) of **what problem it solves**. Optional on partial update. |
 | `tags` | `array<string>` | Yes | Deduplicated, sorted, accent-folded lowercase keywords (merged on update unless `--replace-tags` is set). |
 | `origin` | `string` | No | `"built"` (default on create), `"installed"`, or `"forked"`. Preserved automatically on partial updates. |
-| `usage` | `string` | No | Optional short invocation command or config hint (must never contain secrets). |
+| `usage` | `string` | No | Optional short invocation command or config hint (must never contain secrets). Pass `--usage ""` to clear it. |
 | `created_at` | `string` | Yes | ISO-8601 UTC timestamp when first registered. |
 | `updated_at` | `string` | Yes | ISO-8601 UTC timestamp when last updated. |
 
@@ -71,6 +71,6 @@
 ## Integrity, Concurrency & Security Guarantees
 
 1. **Cross-Process Lock + Atomic Replace:** `register_tool.py` acquires an exclusive lock on `.tools.json.lock` across the entire **read → modify → write** cycle, then writes to a sibling temporary file with `os.fsync()` + `os.replace()`. Concurrent agents never overwrite each other's registrations.
-2. **Safe Partial Upserts:** Updating an existing tool (e.g., adding tags via `--name yt-transcript --tags "chapters"`) preserves `origin`, `kind`, `path`, `summary`, and `usage` unless explicitly changed, and emits `"warnings"` if `kind` or `path` is mutated.
-3. **Fail-Loud Corruption Detection:** If `tools.json` exists on disk but contains invalid JSON or a broken schema, `scan_local.py` exits with code `2` and emits `registry_error` rather than silently pretending zero tools exist.
-4. **Zero Secret Exposure:** Never store API keys, tokens, or credentials in `tools.json`. During read-only auto-discovery of external MCP configs, `scan_local.py` never reads `env` or `headers`, strips `userinfo`/`path`/`query`/`fragment` from URLs (keeping only `scheme://host[:port]`), and uses a strict package/script allowlist for command arguments so positional tokens cannot leak.
+2. **Safe Partial Upserts:** Updating an existing tool (e.g., adding tags via `--name yt-transcript --tags "chapters"`) preserves `origin`, `kind`, `path`, `summary`, and `usage` unless explicitly changed (an explicit `--usage ""` clears `usage`), and emits `"warnings"` if `kind` or `path` is mutated.
+3. **Fail-Loud Corruption Detection:** If `tools.json` exists on disk but contains invalid JSON or a broken schema (including any `tools` element that is not a JSON object), `scan_local.py` exits with code `2` and emits `registry_error`, and `register_tool.py` refuses to write instead of silently dropping the invalid entries.
+4. **Zero Secret Exposure:** Never store API keys, tokens, or credentials in `tools.json`; `register_tool.py` rejects `summary`/`usage` values containing credential-like tokens (`sk-…`, `ghp_…`, `xoxb-…`, `Bearer <token>`, …). During read-only auto-discovery of external MCP configs, `scan_local.py` never reads `env` or `headers`, strips `userinfo`/`path`/`query`/`fragment` from URLs (keeping only `scheme://host[:port]`), and uses a strict package/script allowlist for command arguments so positional tokens cannot leak.

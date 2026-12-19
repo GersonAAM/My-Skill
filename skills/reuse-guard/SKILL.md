@@ -34,7 +34,7 @@ python3 "<SKILL_DIR>/scripts/scan_local.py" --query "<capability or keywords>"
 What it checks (read-only, allowlist-sanitized so secrets in `env`, `args`, or URLs never leak):
 1. Persistent global registry (`~/.agent-registry/tools.json` and `~/.agent-registry/tools/*`).
    - *Note:* If `tools.json` is corrupt, `scan_local.py` exits with code `2` and reports `registry_error` instead of silently returning zero matches—alert the user rather than assuming nothing is registered.
-2. OS-native workspace and user MCP configs (`.mcp.json`, `~/.claude.json` scoped to the current project, Claude Code plugins, Claude Desktop, Cursor, VS Code, Windsurf, Codex `config.toml`, and Antigravity/Gemini MCP dirs).
+2. OS-native workspace and user MCP configs (`.mcp.json`, `~/.claude.json` scoped to the current project, Claude Code plugins, Claude Desktop, Cursor, VS Code, Windsurf, Zed, Codex `config.toml`, and Antigravity/Gemini MCP dirs), checked from the working directory up to the git root.
 3. Installed `SKILL.md` directories across project, user, and plugin trees, plus `AGENT_REGISTRY_PATHS`.
 
 **How to interpret Phase 1 results (Lexical Score vs. Functional Fit):**
@@ -56,20 +56,11 @@ Under the hood (zero auto-installs):
 1. **Agent Skills:** Runs locally installed `skills find` (`npx --no-install skills find`), never downloading unpinned npm packages automatically.
 2. **GitHub:** Runs `gh search repos` sorted by relevance (`best-match`), reporting `pushedAt` (actual code commit date), SPDX license, and stars while excluding archived repos.
 
-Evaluate candidates with the rubric in [references/decision-matrix.md](./references/decision-matrix.md) and present a structured verdict:
-- **`REUSE`**: Permissively licensed, maintained, safe candidate satisfies `>= 80%` of required capabilities.
-- **`FORK / ADAPT`**: Permissively licensed (`MIT`/`Apache-2.0`/`BSD`), small codebase satisfies `50% - 79%` and needs minor local adaptation.
-- **`BUILD`**: Neither Phase 1 nor Phase 2 produced a viable `REUSE` or `FORK` candidate (all candidates had `< 50%` functional fit or failed a License, Maintenance, Footprint, or Security blocker).
+Score candidates with [references/decision-matrix.md](./references/decision-matrix.md) (functional fit, license, maintenance, footprint, security) and state a **`REUSE`**, **`FORK / ADAPT`**, or **`BUILD`** verdict following its ordered rules.
 
 ### Security Gate (Mandatory)
 
-**NEVER** auto-install third-party skills (`npx skills add`), MCP servers, npm/pip packages, or cloned repositories without **explicit user approval**.
-Present:
-1. Source repository URL and star count.
-2. SPDX license and last code push date (`pushed`).
-3. Exact command/runtime that will execute and permissions/env vars required.
-
-Wait for explicit user confirmation before installing or enabling external code.
+**NEVER** auto-install third-party skills (`npx skills add`), MCP servers, npm/pip packages, or cloned repositories without **explicit user approval**. Present the proposal template from the decision matrix (§3) and wait for confirmation before installing or enabling external code.
 
 ---
 

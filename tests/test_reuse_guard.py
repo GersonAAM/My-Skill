@@ -839,5 +839,408 @@ class ReuseGuardTestSuite(unittest.TestCase):
             self.assertTrue((skill_dir / rel_path).is_file(), f"Missing {rel_path}")
 
 
+
+class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.registry_file = self.base / ".agent-registry" / "tools.json"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _scan(self, *argv: str) -> dict:
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            code = scan_local.main(list(argv))
+        self.assertEqual(code, 0, buf.getvalue())
+        return json.loads(buf.getvalue())
+
+    # [R1/O1] Shared helpers live in one module
+    def test_shared_helpers_are_single_source(self) -> None:
+        common = sys.modules["_common"]
+        self.assertIs(scan_local.fold_accents, common.fold_accents)
+        self.assertIs(register_tool.normalize_slug, common.normalize_slug)
+        self.assertIs(scan_local.VALID_KINDS, register_tool.VALID_KINDS)
+        self.assertIs(scan_local.RegistryCorruptError, register_tool.RegistryCorruptError)
+        with mock.patch.dict(os.environ, {"AGENT_REGISTRY_HOME": str(self.base)}, clear=False):
+            os.environ.pop("AGENT_REGISTRY_FILE", None)
+            self.assertEqual(
+                scan_local.resolve_registry_file(None),
+                register_tool.resolve_registry_path(None),
+            )
+
+    # [P9] Both scripts reject non-object tool entries; register_tool never drops them on save
+    def test_invalid_entries_fail_loudly_in_both_scripts(self) -> None:
+        self.registry_file.parent.mkdir(parents=True)
+        original = json.dumps({"schema_version": 1, "tools": [{"name": "ok"}, "garbage"]})
+        self.registry_file.write_text(original, encoding="utf-8")
+        with self.assertRaises(scan_local.RegistryCorruptError):
+            scan_local.load_registered_tools(self.registry_file)
+        with self.assertRaises(register_tool.RegistryCorruptError):
+            register_tool.upsert_tool(
+                self.registry_file, name="new", kind="cli", path="/opt/new", summary="x"
+            )
+        self.assertEqual(self.registry_file.read_text(encoding="utf-8"), original)
+
+    # [R2] plugin.json is parsed once per plugin root
+    def test_plugin_manifest_parsed_once(self) -> None:
+        plug = self.base / "plugins" / "demo"
+        (plug / ".claude-plugin").mkdir(parents=True)
+        (plug / "skills" / "alpha").mkdir(parents=True)
+        (plug / "skills" / "alpha" / "SKILL.md").write_text(
+            "---\nname: alpha\ndescription: Alpha skill\n---\n", encoding="utf-8"
+        )
+        (plug / ".claude-plugin" / "plugin.json").write_text(
+            json.dumps({"name": "demo", "mcpServers": {"demo-srv": {"command": "npx", "args": ["demo-mcp"]}}}),
+            encoding="utf-8",
+        )
+        real_read = scan_local._read_json
+        with mock.patch.object(scan_local, "_read_json", side_effect=real_read) as spy:
+            found = scan_local.discover_plugin_ecosystem(self.base / "plugins")
+        manifest_reads = [c for c in spy.call_args_list if c[0][0].name == "plugin.json"]
+        self.assertEqual(len(manifest_reads), 1)
+        self.assertEqual({e["name"] for e in found}, {"alpha", "demo-srv"})
+
+    # [R3] A custom MCP .json path is read from disk exactly once
+    def test_custom_json_path_read_once(self) -> None:
+        cfg = self.base / "custom.json"
+        cfg.write_text(json.dumps({"mcpServers": {"x": {"command": "uvx", "args": ["x-mcp"]}}}), encoding="utf-8")
+        real_read_text = Path.read_text
+        calls = []
+
+        def spy(self_path, *a, **kw):
+            if self_path == cfg:
+                calls.append(self_path)
+            return real_read_text(self_path, *a, **kw)
+
+        with mock.patch.object(Path, "read_text", spy):
+            entries = scan_local.collect_custom_paths([str(cfg)])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(entries[0]["summary"], "MCP server (uvx x-mcp)")
+
+    # [R4] Corrupt custom tools.json honours --format table and includes the hint in JSON
+    def test_custom_registry_error_output_is_consistent(self) -> None:
+        bad = self.base / "custom" / "tools.json"
+        bad.parent.mkdir()
+        bad.write_text("{nope", encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = scan_local.main(
+                ["--list-all", "--registry", str(self.registry_file), "--no-default-paths",
+                 "--extra-path", str(bad)]
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("hint", json.loads(out.getvalue()))
+        out_t = io.StringIO()
+        with mock.patch("sys.stdout", out_t), mock.patch("sys.stderr", io.StringIO()):
+            code_t = scan_local.main(
+                ["--list-all", "--format", "table", "--registry", str(self.registry_file),
+                 "--no-default-paths", "--extra-path", str(bad)]
+            )
+        self.assertEqual(code_t, 2)
+        self.assertTrue(out_t.getvalue().startswith("ERROR:"))
+
+    # [R5] run_cmd leaves stdout to the parser (single ANSI pass) but still cleans stderr
+    def test_run_cmd_strips_ansi_from_stderr_only(self) -> None:
+        fake = subprocess.CompletedProcess([], 1, "\x1b[1mraw\x1b[0m", "\x1b[31mboom\x1b[0m")
+        with mock.patch.object(search_external.subprocess, "run", return_value=fake):
+            code, out, err = search_external.run_cmd(["x"], timeout_sec=1)
+        self.assertEqual(err, "boom")
+        self.assertIn("\x1b[", out)
+
+    # [O4] Frontmatter: inline scalars don't swallow following nested blocks; lists are parsed
+    def test_frontmatter_lists_and_nested_maps(self) -> None:
+        text = (
+            "---\n"
+            "name: demo\n"
+            "description: First line\n"
+            "  continues here\n"
+            "metadata:\n"
+            "  author: someone\n"
+            "  tags:\n"
+            "    - nested\n"
+            "tags:\n"
+            "  - pdf\n"
+            "  - \"ocr\"\n"
+            "keywords: [invoices, facturas]\n"
+            "---\n"
+        )
+        meta = scan_local.parse_frontmatter(text)
+        self.assertEqual(meta["description"], "First line continues here")
+        self.assertEqual(meta["tags"], "pdf, ocr")
+        self.assertNotIn("metadata", meta)
+        self.assertEqual(meta["name"], "demo")
+
+    # [O5] --usage "" clears usage; secrets in usage/summary are rejected
+    def test_usage_clear_and_secret_rejection(self) -> None:
+        register_tool.upsert_tool(
+            self.registry_file, name="t1", kind="cli", path="/opt/t1", summary="Tool one",
+            usage="t1 --help",
+        )
+        res = register_tool.upsert_tool(self.registry_file, name="t1", tags="extra")
+        self.assertEqual(res["tool"]["usage"], "t1 --help")
+        res = register_tool.upsert_tool(self.registry_file, name="t1", usage="")
+        self.assertNotIn("usage", res["tool"])
+        for field, value in (
+            ("usage", "OPENAI_API_KEY=sk-proj-abc123def456ghi789 t1"),
+            ("usage", "curl -H 'Authorization: Bearer abcdef0123456789abcdef'"),
+            ("summary", "Uses token ghp_ABCDEFGHIJ0123456789xyz"),
+        ):
+            with self.assertRaises(ValueError):
+                register_tool.upsert_tool(self.registry_file, name="t1", **{field: value})
+        # Ordinary prose mentioning bearer tokens is fine
+        ok = register_tool.upsert_tool(
+            self.registry_file, name="t1", summary="Validates Bearer token auth headers"
+        )
+        self.assertEqual(ok["status"], "ok")
+
+    # [O6] CI covers both the tomllib path (3.11+) and the 3.8-3.10 fallback
+    def test_ci_matrix_covers_tomllib_and_fallback(self) -> None:
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn('python-version: "3.8"', ci)
+        self.assertIn('python-version: "3.13"', ci)
+
+    # [E1] skills find and gh search run concurrently
+    def test_external_searches_run_in_parallel(self) -> None:
+        import threading
+        import time as _time
+
+        barrier = threading.Barrier(2, timeout=5)
+
+        def slow(name):
+            def _inner(*a, **kw):
+                barrier.wait()  # deadlocks (BrokenBarrierError) if executed sequentially
+                _time.sleep(0.05)
+                return {"available": True, "results": [], "who": name}
+            return _inner
+
+        buf = io.StringIO()
+        with mock.patch.object(search_external, "search_skills_registry", side_effect=slow("s")), \
+                mock.patch.object(search_external, "search_github_repos", side_effect=slow("g")), \
+                mock.patch("sys.stdout", buf):
+            code = search_external.main(["--query", "pdf"])
+        self.assertEqual(code, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["skills"]["who"], "s")
+        self.assertEqual(payload["github"]["who"], "g")
+
+    # [E2] SKILL.md and README reads are bounded
+    def test_bounded_reads(self) -> None:
+        skill_dir = self.base / "skills" / "huge"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: huge\ndescription: Big skill\n---\n" + ("x" * 2_000_000), encoding="utf-8"
+        )
+        real_open = Path.open
+        reads = []
+
+        class Wrapper:
+            def __init__(self, handle):
+                self.handle = handle
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.handle.close()
+
+            def read(self, n=-1):
+                reads.append(n)
+                return self.handle.read(n)
+
+        def spy_open(path_self, *a, **kw):
+            return Wrapper(real_open(path_self, *a, **kw))
+
+        with mock.patch.object(Path, "open", spy_open):
+            entries = scan_local.discover_skills_in_dir(self.base / "skills", "project-skill")
+        self.assertEqual(entries[0]["summary"], "Big skill")
+        self.assertTrue(reads and all(0 < n <= scan_local.SKILL_HEAD_CHARS for n in reads))
+
+    # [E3/E4] Prepared query + cached stemmer + fuzzy pruning give identical scores
+    def test_prepared_query_scores_match_and_fuzzy_pruning(self) -> None:
+        tool = {"name": "playwright-crawler", "tags": ["playwright", "scraping"],
+                "summary": "Headless browser automation"}
+        tokens = scan_local.tokenize("playwrigt scrapng navegador", drop_stopwords=True)
+        prepared = scan_local.prepare_query(tokens)
+        self.assertEqual(
+            scan_local.score_tool(tokens, tool),
+            scan_local.score_tool(tokens, tool, prepared=prepared),
+        )
+        self.assertTrue(hasattr(scan_local.stem_token, "cache_info"))
+        pq = scan_local.PreparedToken("transcript")
+        # Length bound alone rules this out (2*5/(10+20) < 0.8) without running difflib
+        with mock.patch.object(pq.matcher, "ratio", side_effect=AssertionError("ratio called")):
+            self.assertEqual(scan_local._fuzzy_ratio(pq, "t" + "x" * 19), 0.0)
+        self.assertGreaterEqual(scan_local._fuzzy_ratio(pq, "transcrpt"), 0.8)
+
+    # [E5] Symlinked skill dirs are still deduplicated after the scandir rewrite
+    def test_scandir_walk_dedupes_symlinks(self) -> None:
+        root = self.base / "skills"
+        (root / "real" / "one").mkdir(parents=True)
+        (root / "real" / "one" / "SKILL.md").write_text("---\nname: one\n---\n", encoding="utf-8")
+        try:
+            os.symlink(root / "real", root / "alias", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks not available")
+        entries = scan_local.discover_skills_in_dir(root, "project-skill")
+        self.assertEqual([e["name"] for e in entries], ["one"])
+
+    # [P1] Singular / plural / gerund converge on one stem
+    def test_stemmer_silent_e_and_y_forms(self) -> None:
+        stem = scan_local.stem_token
+        for group in (
+            ("store", "stores"), ("ignore", "ignores"), ("restore", "restores"),
+            ("score", "scores"), ("scale", "scales"), ("locale", "locales"),
+            ("phone", "phones"), ("clone", "clones"), ("milestone", "milestones"),
+            ("cache", "caches", "caching"), ("parse", "parses", "parsing"),
+            ("route", "routes", "routing"), ("query", "queries"), ("cookie", "cookies"),
+            ("sensor", "sensores"), ("canal", "canales"), ("string", "strings"),
+            ("database", "databases"), ("repository", "repositories"),
+        ):
+            self.assertEqual(len({stem(w) for w in group}), 1, group)
+
+    # [P2] Windows shims, uv/docker/deno launchers, and --flag=value forms
+    def test_mcp_command_launcher_coverage(self) -> None:
+        cases = [
+            ("npx.cmd", ["-y", "@modelcontextprotocol/server-github"], "@modelcontextprotocol/server-github"),
+            ("C:\\tools\\uvx.exe", ["mcp-server-fetch"], "mcp-server-fetch"),
+            ("uv", ["run", "mcp-server-git"], "mcp-server-git"),
+            ("uv", ["--directory", "/srv/x", "run", "server.py"], "server.py"),
+            ("uv", ["tool", "run", "mcp-git"], "mcp-git"),
+            ("docker", ["run", "-i", "--rm", "-e", "PGPASS=hunter2", "mcp/postgres:latest"], "mcp/postgres"),
+            ("docker", ["run", "-i", "ghcr.io/github/github-mcp-server@sha256:abc"], "github/github-mcp-server"),
+            ("deno", ["run", "-A", "server.ts"], "server.ts"),
+            ("deno", ["run", "--allow-net=api.x.com", "npm:@acme/mcp-tool@1.2"], "@acme/mcp-tool"),
+            ("npx", ["--package=@scope/pkg", "bin-name"], "@scope/pkg"),
+            ("uvx", ["--from=weather-mcp[cli]==1.0", "weather"], "weather-mcp"),
+            ("pipx", ["run", "mcp-time"], "mcp-time"),
+        ]
+        for command, args, ident in cases:
+            summary, tokens = scan_local.sanitize_mcp_command(command, args)
+            self.assertIn(ident, summary, (command, args, summary))
+            self.assertNotIn("hunter2", summary)
+            self.assertNotIn("cmd", tokens)
+            self.assertNotIn("exe", tokens)
+
+    # [P3] TOML fallback keeps '#' inside strings and reads multi-line arrays
+    def test_toml_fallback_hash_in_url_and_multiline_args(self) -> None:
+        toml = (
+            "[mcp_servers.docs]\n"
+            'url = "https://example.com/mcp#frag"  # trailing comment\n'
+            "[mcp_servers.multi]\n"
+            'command = "npx"\n'
+            "args = [\n"
+            '  "-y",  # flag\n'
+            '  "pkg-#1-mcp",\n'
+            "]\n"
+        )
+        parsed = scan_local._parse_toml_mcp_fallback(toml)
+        self.assertEqual(parsed["docs"]["url"], "https://example.com/mcp#frag")
+        self.assertEqual(parsed["multi"]["args"], ["-y", "pkg-#1-mcp"])
+
+    # [P4] Skill tags include frontmatter tags/keywords; schema dirs index every tool file
+    def test_skill_frontmatter_tags_and_full_schema_indexing(self) -> None:
+        sdir = self.base / "skills" / "doc-tool"
+        sdir.mkdir(parents=True)
+        (sdir / "SKILL.md").write_text(
+            "---\nname: doc-tool\ndescription: Does things\ntags: [ocr, invoices, mcp]\n---\n",
+            encoding="utf-8",
+        )
+        entry = scan_local.discover_skills_in_dir(self.base / "skills", "project-skill")[0]
+        self.assertIn("ocr", entry["tags"])
+        self.assertIn("invoices", entry["tags"])
+        self.assertNotIn("mcp", entry["tags"])
+
+        srv = self.base / "mcp" / "big-server"
+        srv.mkdir(parents=True)
+        for i in range(20):
+            (srv / f"a_tool_{i:02d}.json").write_text("{}", encoding="utf-8")
+        (srv / "zebra_export.json").write_text("{}", encoding="utf-8")
+        (srv / "instructions.md").write_text("# Big Server\nManages zoo inventories\n", encoding="utf-8")
+        found = scan_local.discover_mcp_schema_dirs(self.base / "mcp", "active-mcp")[0]
+        self.assertIn("zebra", found["tags"])
+        self.assertIn("Big Server", found["summary"])
+
+    # [P5] Monorepo subdirectories see repo-root configs; new native paths are targeted
+    def test_monorepo_root_and_new_native_paths(self) -> None:
+        repo = self.base / "repo"
+        sub = repo / "apps" / "web"
+        sub.mkdir(parents=True)
+        (repo / ".git").mkdir()
+        roots = scan_local.project_search_roots(sub, self.base / "home")
+        self.assertEqual(roots, [sub, sub.parent, repo])
+        home = self.base / "home"
+        targets = scan_local.default_discovery_targets(sub, home, sys_platform="linux", environ={})
+        mcp_paths = {p for p, _ in targets["mcp_json"]}
+        skill_paths = {p for p, _ in targets["skills"]}
+        self.assertIn(repo / ".mcp.json", mcp_paths)
+        self.assertIn(repo / ".agents" / "skills", skill_paths)
+        self.assertIn(sub / "_agents" / "skills", skill_paths)
+        self.assertIn(home / ".windsurf" / "skills", skill_paths)
+        self.assertIn(home / ".config" / "Code - Insiders" / "User" / "mcp.json", mcp_paths)
+        self.assertIn(home / ".config" / "zed" / "settings.json", mcp_paths)
+        # Without a git repo only the project dir itself is used
+        lone = self.base / "lone" / "x"
+        lone.mkdir(parents=True)
+        self.assertEqual(scan_local.project_search_roots(lone, self.base), [lone])
+
+    def test_zed_jsonc_settings_context_servers(self) -> None:
+        zed = self.base / "settings.json"
+        zed.write_text(
+            '{\n  // Zed settings\n  "theme": "One Dark",\n'
+            '  "context_servers": {\n    "pg": {"command": {"path": "npx", "args": ["-y", "pg-mcp"]}},\n  },\n}\n',
+            encoding="utf-8",
+        )
+        entries = scan_local.extract_mcp_entries_from_file(zed, "user-mcp")
+        self.assertEqual(entries[0]["name"], "pg")
+        self.assertEqual(entries[0]["summary"], "MCP server (npx pg-mcp)")
+
+    # [P6] Dotted product names and long LLM-style queries
+    def test_dotted_names_and_long_query_scoring(self) -> None:
+        self.assertIn("nextjs", scan_local.tokenize("Next.js app router"))
+        self.assertIn("server", scan_local.tokenize("server.js"))
+        tool = {"name": "pdf-ocr", "tags": ["pdf", "ocr"], "summary": "Extract text from scanned PDFs"}
+        long_q = scan_local.tokenize(
+            "extract text from scanned pdf invoices quickly offline", drop_stopwords=True
+        )
+        self.assertGreaterEqual(scan_local.score_tool(long_q, tool), 0.6)
+
+    # [P7] '-' vs '_' duplicates merge
+    def test_dedupe_ignores_separator_style(self) -> None:
+        merged = scan_local.deduplicate_tools(
+            [
+                {"name": "yt-transcript", "kind": "mcp", "source": "registry", "tags": ["a"], "summary": "s", "path": "p"},
+                {"name": "yt_transcript", "kind": "mcp", "source": "user-mcp", "tags": ["b"], "summary": "s", "path": "q"},
+            ]
+        )
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["tags"], ["a", "b"])
+
+    # [P8] Spanish queries are translated for external search; description lines aren't skills
+    def test_external_query_translation_and_description_mentions(self) -> None:
+        self.assertEqual(search_external.translate_query("subtítulos de youtube"), "subtitles youtube")
+        self.assertEqual(search_external.translate_query("bases de datos postgres"), "database postgres")
+        self.assertEqual(search_external.translate_query("postgres mcp"), "postgres mcp")
+        stdout = (
+            "acme/skills@pdf-tools\n"
+            "    Fork of other-org/pdf-lib with OCR support\n"
+            "beta/repo@second\n"
+        )
+        ids = [r["id"] for r in search_external.parse_skills_find_output(stdout, limit=5)]
+        self.assertEqual(ids, ["acme/skills@pdf-tools", "beta/repo@second"])
+        captured = {}
+
+        def fake_gh(query, **kw):
+            captured["q"] = query
+            return {"available": True, "results": []}
+
+        buf = io.StringIO()
+        with mock.patch.object(search_external, "search_github_repos", side_effect=fake_gh), \
+                mock.patch("sys.stdout", buf):
+            search_external.main(["--query", "navegador automatizado", "--skip-skills"])
+        self.assertEqual(captured["q"], "browser automatizado")
+        self.assertEqual(json.loads(buf.getvalue())["effective_query"], "browser automatizado")
+
 if __name__ == "__main__":
     unittest.main()

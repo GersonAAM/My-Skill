@@ -20,6 +20,8 @@ jobs:
             python-version: "3.9"
           - os: ubuntu-latest
             python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
           - os: windows-latest
             python-version: "3.9"
           - os: windows-latest

@@ -10,13 +10,21 @@ filters archived repositories, strips ANSI codes, and emits compact JSON or tabl
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from _common import ES_TO_EN, apply_phrase_replacements, fold_accents  # noqa: E402
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -28,6 +36,15 @@ SKILL_ID_RE = re.compile(
     r"(?:@[A-Za-z0-9][A-Za-z0-9._-]{0,63})?)"
     r"(?=$|[\s`\"'),:;])"
 )
+
+# Decorations that may precede a skill identifier at the start of a `skills find` line.
+LINE_DECORATION_RE = re.compile(r"^[\s\-─│└├•*>]*(?:\d+[.)]\s*)?(?:npx\s+skills\s+add\s+)?")
+NPX_SKILLS_ADD_RE = re.compile(r"\bnpx\s+skills\s+add\b")
+QUERY_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9.+#-]*")
+SPANISH_STOPWORDS = {
+    "a", "al", "con", "crear", "de", "del", "el", "en", "hacer", "la", "las", "los",
+    "para", "por", "que", "un", "una", "unos", "unas", "y",
+}
 
 TupleResult = Tuple[int, str, str]
 
@@ -53,11 +70,27 @@ def run_cmd(cmd: List[str], timeout_sec: int) -> TupleResult:
             shell=False,
             env=env,
         )
-        return proc.returncode, strip_ansi(proc.stdout), strip_ansi(proc.stderr)
+        # stdout is cleaned by its consumer (the skills parser); gh emits plain JSON
+        return proc.returncode, proc.stdout, strip_ansi(proc.stderr)
     except subprocess.TimeoutExpired:
         return 124, "", f"Timed out after {timeout_sec}s"
     except OSError as exc:
         return 127, "", str(exc)
+
+
+def _skill_id_at_line_start(line_without_urls: str) -> Optional[str]:
+    """Return the identifier only when it opens the line (after list/tree decorations).
+
+    Description lines that merely mention `owner/repo` mid-sentence are not skill rows.
+    """
+    prefix = LINE_DECORATION_RE.match(line_without_urls)
+    rest = line_without_urls[prefix.end():] if prefix else line_without_urls
+    match = SKILL_ID_RE.search(rest)
+    if not match:
+        return None
+    if rest[: match.start(1)].strip(" `\"'("):
+        return None
+    return match.group(1).rstrip(".")
 
 
 def parse_skills_find_output(stdout: str, limit: int) -> List[Dict[str, str]]:
@@ -65,14 +98,16 @@ def parse_skills_find_output(stdout: str, limit: int) -> List[Dict[str, str]]:
     results: List[Dict[str, str]] = []
     seen = set()
     clean_lines = [ln.strip() for ln in strip_ansi(stdout).splitlines() if ln.strip()]
+    consumed: set = set()
 
     for idx, line in enumerate(clean_lines):
+        if idx in consumed:
+            continue
         urls_in_line = URL_RE.findall(line)
         line_without_urls = URL_RE.sub(" ", line)
-        match = SKILL_ID_RE.search(line_without_urls)
-        if not match:
+        identifier = _skill_id_at_line_start(line_without_urls)
+        if not identifier:
             continue
-        identifier = match.group(1).rstrip(".")
         owner = identifier.split("/", 1)[0].lower()
         if owner in ("http", "https", "npx", "npm", "pnpm", "yarn"):
             continue
@@ -82,7 +117,7 @@ def parse_skills_find_output(stdout: str, limit: int) -> List[Dict[str, str]]:
 
         summary_parts: List[str] = []
         remainder = line_without_urls.replace(identifier, " ").strip(" -─│└├•*>:")
-        remainder = re.sub(r"\bnpx\s+skills\s+add\b", "", remainder).strip()
+        remainder = NPX_SKILLS_ADD_RE.sub("", remainder).strip()
         if remainder:
             summary_parts.append(remainder)
 
@@ -91,10 +126,13 @@ def parse_skills_find_output(stdout: str, limit: int) -> List[Dict[str, str]]:
             next_no_urls = URL_RE.sub(" ", next_line).strip()
             if (
                 next_no_urls
-                and not SKILL_ID_RE.search(next_no_urls)
+                and not _skill_id_at_line_start(next_no_urls)
                 and "npx skills" not in next_no_urls.lower()
             ):
                 summary_parts.append(next_no_urls.strip(" -─│└├•"))
+                consumed.add(idx + 1)
+                if not urls_in_line:
+                    urls_in_line = URL_RE.findall(next_line)
             elif not urls_in_line:
                 urls_in_line = URL_RE.findall(next_line)
 
@@ -110,6 +148,28 @@ def parse_skills_find_output(stdout: str, limit: int) -> List[Dict[str, str]]:
             break
 
     return results
+
+
+def translate_query(query: str) -> str:
+    """Rewrite Spanish capability keywords to English so GitHub/skills.sh recall does not collapse.
+
+    "subtítulos de youtube" -> "subtitles youtube". Returns the input unchanged when
+    nothing needs translating.
+    """
+    folded = fold_accents(query.lower())
+    replaced = apply_phrase_replacements(folded)
+    translated_any = replaced != folded
+    out: List[str] = []
+    for tok in QUERY_TOKEN_RE.findall(replaced):
+        if tok in ES_TO_EN:
+            translated_any = True
+            tok = ES_TO_EN[tok]
+        if tok not in out:
+            out.append(tok)
+    if not translated_any:
+        return query
+    kept = [tok for tok in out if tok not in SPANISH_STOPWORDS]
+    return " ".join(kept) if kept else query
 
 
 def search_skills_registry(
@@ -220,7 +280,10 @@ def search_github_repos(
 
 
 def format_table(payload: Dict[str, Any]) -> str:
-    lines: List[str] = [f"External discovery for '{payload['query']}':"]
+    header = f"External discovery for '{payload['query']}'"
+    if payload.get("effective_query"):
+        header += f" (searched as '{payload['effective_query']}')"
+    lines: List[str] = [header + ":"]
     skills_block = payload.get("skills", {})
     gh_block = payload.get("github", {})
 
@@ -307,6 +370,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Include archived GitHub repositories",
     )
     parser.add_argument(
+        "--no-translate",
+        action="store_true",
+        help="Send the query verbatim (by default Spanish keywords are translated to English)",
+    )
+    parser.add_argument(
         "--format",
         choices=("json", "table"),
         default="json",
@@ -319,35 +387,41 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     limit = max(1, min(args.limit, 15))
+    effective_query = args.query if args.no_translate else translate_query(args.query)
 
-    skills_res = (
-        {"available": False, "reason": "skipped by flag", "results": []}
-        if args.skip_skills
-        else search_skills_registry(
-            args.query,
+    skipped = {"available": False, "reason": "skipped by flag", "results": []}
+    jobs: Dict[str, Callable[[], Dict[str, Any]]] = {}
+    if not args.skip_skills:
+        jobs["skills"] = lambda: search_skills_registry(
+            effective_query,
             limit=limit,
             timeout_sec=args.timeout,
             allow_npx_dl=args.allow_npx_dl,
         )
-    )
-    gh_res = (
-        {"available": False, "reason": "skipped by flag", "results": []}
-        if args.skip_github
-        else search_github_repos(
-            args.query,
+    if not args.skip_github:
+        jobs["github"] = lambda: search_github_repos(
+            effective_query,
             limit=limit,
             timeout_sec=args.timeout,
             sort_by=args.sort,
             include_archived=args.include_archived,
         )
-    )
 
-    payload = {
+    # Both lookups are network-bound: run them concurrently so latency is max(), not sum()
+    results: Dict[str, Dict[str, Any]] = {}
+    if jobs:
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            futures = {name: pool.submit(job) for name, job in jobs.items()}
+            results = {name: fut.result() for name, fut in futures.items()}
+
+    payload: Dict[str, Any] = {
         "query": args.query,
         "security_gate": "NEVER auto-install third-party code without explicit user approval.",
-        "skills": skills_res,
-        "github": gh_res,
+        "skills": results.get("skills", skipped),
+        "github": results.get("github", skipped),
     }
+    if effective_query != args.query:
+        payload["effective_query"] = effective_query
     if args.format == "table":
         print(format_table(payload))
     else:

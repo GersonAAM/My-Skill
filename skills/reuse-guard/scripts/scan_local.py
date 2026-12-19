@@ -6,9 +6,10 @@ Features:
 - Scans ~/.agent-registry/tools.json (failing loudly if corrupt) and ~/.agent-registry/tools/*
 - Auto-discovers read-only MCP configs across Linux, macOS, and Windows (.mcp.json,
   ~/.claude.json scoped to current project, Claude Code plugins, Claude Desktop,
-  Cursor, VS Code, Windsurf, Codex config.toml, and Antigravity/Gemini MCP dirs)
-  with strict allowlist sanitization so secrets in env, args, or URLs never leak.
-- Auto-discovers SKILL.md files across project, user, and plugin directories.
+  Cursor, VS Code / Insiders, Windsurf, Zed, Codex config.toml, and Antigravity/Gemini
+  MCP dirs) with strict allowlist sanitization so secrets in env, args, or URLs never leak.
+- Auto-discovers SKILL.md files across project, user, and plugin directories; project
+  paths are checked from the working directory up to the enclosing git root.
 - Supports AGENT_REGISTRY_PATHS env var for custom search folders/files.
 - Accent-insensitive, high-precision EN/ES synonym & fuzzy matching.
 - Compact LLM-friendly JSON or table output (top 5 matches by default).
@@ -18,59 +19,44 @@ from __future__ import annotations
 
 import argparse
 import difflib
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
 import re
 import sys
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
-import unicodedata
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import urlsplit
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from _common import (  # noqa: E402
+    CONCEPT_CLUSTERS,
+    SECRET_PREFIX_RE,
+    VALID_KINDS,
+    RegistryCorruptError,
+    abs_path,
+    apply_phrase_replacements,
+    dedupe_key,
+    fold_accents,
+    read_registry_document,
+    resolve_registry_path,
+    validate_registry_data,
+)
 
 try:
     import tomllib  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - Python < 3.11
     tomllib = None  # type: ignore[assignment]
 
-
-class RegistryCorruptError(RuntimeError):
-    """Raised when ~/.agent-registry/tools.json exists but is unreadable or invalid."""
-
-
-# High-precision bilingual & technical synonym clusters (true translations and
-# canonical abbreviations only — avoids broad terms like "media", "web", or "model").
-CONCEPT_CLUSTERS: Tuple[Set[str], ...] = (
-    {"youtube", "yt"},
-    {
-        "transcript",
-        "transcription",
-        "transcripcion",
-        "transcribir",
-        "subtitle",
-        "subtitulo",
-        "caption",
-        "srt",
-        "vtt",
-    },
-    {"database", "db", "bbdd"},
-    {"postgres", "postgresql", "psql"},
-    {"browser", "navegador"},
-    {"scrape", "scraping", "scraper", "webscraping"},
-    {"email", "mail", "correo"},
-    {"notification", "notificacion"},
-    {"document", "documento"},
-    {"image", "imagen"},
-    {"repository", "repositorio", "repo"},
-    {"auth", "authentication", "autenticacion"},
-    {"container", "contenedor"},
-    {"kubernetes", "k8s"},
-    {"deploy", "deployment", "despliegue"},
-    {"test", "testing", "prueba"},
-    {"calendar", "calendario"},
-    {"spreadsheet", "planilla", "excel"},
-    {"voice", "voz", "speech"},
-    {"notebook", "jupyter", "ipynb"},
-)
+# Bounded reads: frontmatter is parsed from the first 120 lines and READMEs only
+# contribute their first non-empty line, so never load whole files into memory.
+SKILL_HEAD_CHARS = 16384
+README_HEAD_CHARS = 4096
+MANIFEST_HEAD_CHARS = 4096
+MAX_SCHEMA_TOOL_FILES = 256
 
 STOPWORDS: Set[str] = {
     "a",
@@ -121,9 +107,12 @@ MCP_NOISE_TOKENS: Set[str] = {
     "cjs",
     "cli",
     "client",
+    "cmd",
     "configured",
     "deno",
+    "docker",
     "endpoint",
+    "exe",
     "js",
     "mcp",
     "mjs",
@@ -133,6 +122,7 @@ MCP_NOISE_TOKENS: Set[str] = {
     "pipx",
     "plugin",
     "pnpx",
+    "podman",
     "py",
     "python",
     "python3",
@@ -141,6 +131,7 @@ MCP_NOISE_TOKENS: Set[str] = {
     "servers",
     "sh",
     "ts",
+    "uv",
     "uvx",
     "via",
 }
@@ -180,6 +171,23 @@ STEM_EXCEPTIONS: Set[str] = {
     "windows",
 }
 
+# Dotted product names kept as a single token ("Next.js" -> "nextjs").
+DOTTED_NAMES: Set[str] = {
+    "chartjs",
+    "d3js",
+    "expressjs",
+    "nestjs",
+    "nextjs",
+    "nodejs",
+    "nuxtjs",
+    "reactjs",
+    "socketio",
+    "solidjs",
+    "threejs",
+    "vitejs",
+    "vuejs",
+}
+
 SKIP_DIRS: Set[str] = {
     ".git",
     ".hg",
@@ -197,35 +205,92 @@ SKIP_DIRS: Set[str] = {
     "venv",
 }
 
-PACKAGE_LAUNCHERS: Set[str] = {"npx", "pnpx", "bunx", "uvx", "pipx"}
-SCRIPT_RUNTIMES: Set[str] = {
-    "node",
-    "python",
-    "python3",
-    "python.exe",
-    "deno",
-    "bun",
-    "bash",
-    "sh",
-    "ruby",
+PACKAGE_LAUNCHERS: Set[str] = {"npx", "pnpx", "bunx", "uvx", "pipx", "uv", "pnpm", "yarn"}
+SCRIPT_RUNTIMES: Set[str] = {"node", "python", "python3", "deno", "bun", "bash", "sh", "ruby"}
+CONTAINER_RUNTIMES: Set[str] = {"docker", "podman"}
+WINDOWS_EXE_SUFFIXES = (".exe", ".cmd", ".bat")
+# Leading subcommands skipped before the package/script argument.
+LAUNCHER_SUBCOMMANDS: Dict[str, Set[str]] = {
+    "uv": {"run", "tool"},
+    "pipx": {"run"},
+    "pnpm": {"dlx", "exec"},
+    "yarn": {"dlx", "exec"},
+    "deno": {"run"},
+    "bun": {"run", "x"},
+    "docker": {"run", "container"},
+    "podman": {"run", "container"},
 }
-LAUNCHER_FLAGS_WITH_VALUE: Set[str] = {"--from", "-p", "--package", "--python"}
+LAUNCHER_FLAGS_WITH_VALUE: Set[str] = {
+    "--from",
+    "-p",
+    "--package",
+    "--python",
+    "--with",
+    "--directory",
+    "--project",
+    "--spec",
+}
+# Flags whose value IS the package to report (e.g. `uvx --from pkg tool`).
+LAUNCHER_PACKAGE_FLAGS: Set[str] = {"--from", "-p", "--package", "--spec"}
+CONTAINER_FLAGS_WITH_VALUE: Set[str] = {
+    "-e",
+    "--env",
+    "--env-file",
+    "-v",
+    "--volume",
+    "--mount",
+    "--name",
+    "--network",
+    "--net",
+    "-p",
+    "--publish",
+    "-w",
+    "--workdir",
+    "--entrypoint",
+    "-u",
+    "--user",
+    "--platform",
+    "--label",
+    "-l",
+    "--add-host",
+    "--memory",
+    "-m",
+    "--cpus",
+    "--pull",
+    "-h",
+    "--hostname",
+}
+RUNTIME_SPECIFIER_PREFIXES = ("npm:", "jsr:", "pypi:")
 SAFE_PACKAGE_RE = re.compile(r"^(?:@[a-z0-9_.-]+/)?[a-z][a-z0-9_.-]{1,55}$")
 SAFE_PY_MODULE_RE = re.compile(r"^[a-z_][a-z0-9_.]{1,55}$")
+SAFE_IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*){0,3}$")
 SAFE_SCRIPT_EXTS = (".js", ".mjs", ".cjs", ".ts", ".py", ".sh", ".rb")
-SECRET_PREFIX_RE = re.compile(
-    r"^(?:sk-|pk-|rk-|ghp_|gho_|ghu_|ghs_|github_pat_|xox[abprs]-|aiza|akia|asia|eyj|tok_|sec_|bearer\b)",
-    re.IGNORECASE,
-)
+
+_PATH_SEP_RE = re.compile(r"[/\\]")
+_CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
+_DOTTED_RE = re.compile(r"\b([a-z0-9]+)\.(js|io)\b")
+_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
+_VOWEL_RE = re.compile(r"[aeiouy]")
+_FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
+_BLOCK_SCALAR_MARKERS = (">", ">-", "|", "|-", ">+", "|+")
 
 
-def fold_accents(text: str) -> str:
-    normalized = unicodedata.normalize("NFKD", text)
-    return "".join(ch for ch in normalized if not unicodedata.combining(ch))
+def _finalize_stem(stem: str) -> str:
+    """Normalize English silent -e and consonant+y so singular/plural/gerund forms converge."""
+    if len(stem) >= 5 and stem.endswith("e"):
+        return stem[:-1]
+    if len(stem) >= 4 and stem.endswith("y") and stem[-2] not in "aeiou":
+        return stem[:-1] + "i"
+    return stem
 
 
+@lru_cache(maxsize=4096)
 def stem_token(token: str) -> str:
-    """Coherent lightweight stemmer for English & Spanish technical plurals."""
+    """Coherent lightweight stemmer for English & Spanish technical plurals.
+
+    Both the singular and the inflected forms are mapped to the same stem, e.g.
+    store/stores, cache/caches/caching, parse/parsing, query/queries, sensor/sensores.
+    """
     if len(token) <= 3 or token in STEM_EXCEPTIONS:
         return token
     if token.endswith(("ss", "us", "is")):
@@ -233,18 +298,20 @@ def stem_token(token: str) -> str:
     if len(token) > 5 and token.endswith("ciones"):
         return token[:-6] + "cion"
     if len(token) > 4 and token.endswith("ies"):
-        return token[:-3] + "y"
+        return token[:-3] + "i"
     if len(token) > 5 and token.endswith(("ches", "shes", "sses")):
-        return token[:-2]
+        return _finalize_stem(token[:-2])
     if len(token) > 4 and token.endswith(("xes", "zes")):
         return token[:-2]
     if len(token) > 5 and token.endswith(("ores", "ales", "ones")):
+        # Spanish plural (sensores -> sensor) and English -ore/-ale/-one plural
+        # (stores -> stor, matching store -> stor) converge on the same stem.
         return token[:-2]
-    if len(token) > 5 and token.endswith("ing"):
-        return token[:-3]
+    if len(token) > 5 and token.endswith("ing") and _VOWEL_RE.search(token[:-3]):
+        return _finalize_stem(token[:-3])
     if token.endswith("s"):
-        return token[:-1]
-    return token
+        return _finalize_stem(token[:-1])
+    return _finalize_stem(token)
 
 
 SYNONYM_MAP: Dict[str, Set[str]] = {}
@@ -254,14 +321,18 @@ for _cluster in CONCEPT_CLUSTERS:
         SYNONYM_MAP.setdefault(_term, set()).update(_stemmed_cluster)
 
 
+def _join_dotted(match: "re.Match[str]") -> str:
+    joined = match.group(1) + match.group(2)
+    return joined if joined in DOTTED_NAMES else match.group(0)
+
+
 def tokenize(text: str, drop_stopwords: bool = False) -> List[str]:
     if not text:
         return []
-    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
-    folded = fold_accents(spaced.lower())
-    folded = re.sub(r"\bbases?\s+de\s+datos\b", "database", folded)
-    folded = re.sub(r"\bhojas?\s+de\s+calculo\b", "spreadsheet", folded)
-    raw_tokens = re.findall(r"[a-z0-9]{2,}", folded)
+    spaced = _CAMEL_RE.sub(r"\1 \2", text)
+    folded = apply_phrase_replacements(fold_accents(spaced.lower()))
+    folded = _DOTTED_RE.sub(_join_dotted, folded)
+    raw_tokens = _TOKEN_RE.findall(folded)
     if drop_stopwords:
         filtered = [t for t in raw_tokens if t not in STOPWORDS]
         return filtered if filtered else raw_tokens
@@ -279,22 +350,33 @@ def expand_token(token: str) -> Set[str]:
 
 
 def resolve_registry_file(explicit_registry: Optional[str] = None) -> Path:
-    if explicit_registry:
-        return Path(os.path.abspath(os.path.expanduser(explicit_registry))).resolve()
-    env_file = os.environ.get("AGENT_REGISTRY_FILE", "").strip()
-    if env_file:
-        return Path(os.path.abspath(os.path.expanduser(env_file))).resolve()
-    env_home = os.environ.get("AGENT_REGISTRY_HOME", "").strip()
-    base = (
-        Path(os.path.abspath(os.path.expanduser(env_home)))
-        if env_home
-        else Path.home() / ".agent-registry"
-    )
-    return Path(os.path.abspath(str(base / "tools.json"))).resolve()
+    return resolve_registry_path(explicit_registry)
+
+
+def _read_head(path: Path, max_chars: int) -> str:
+    """Read at most `max_chars` characters of a text file (empty string on error)."""
+    try:
+        with path.open("r", encoding="utf-8", errors="ignore") as handle:
+            return handle.read(max_chars)
+    except OSError:
+        return ""
+
+
+def _first_meaningful_line(text: str) -> str:
+    for line in text.splitlines():
+        clean = line.lstrip("# ").strip()
+        if clean and not clean.startswith("---"):
+            return clean
+    return ""
 
 
 def parse_frontmatter(markdown_text: str) -> Dict[str, str]:
-    """Lightweight zero-dependency YAML frontmatter parser for SKILL.md files."""
+    """Lightweight zero-dependency YAML frontmatter parser for SKILL.md files.
+
+    Supports inline scalars, plain multi-line scalars, block scalars (| / >), and
+    block lists (`tags:` followed by `- item` lines, returned comma-joined).
+    Nested mappings under a key (e.g. `metadata:`) are ignored.
+    """
     lines = markdown_text.splitlines()
     if not lines or lines[0].strip() != "---":
         return {}
@@ -308,37 +390,62 @@ def parse_frontmatter(markdown_text: str) -> Dict[str, str]:
 
     result: Dict[str, str] = {}
     current_key: Optional[str] = None
-    multiline_parts: List[str] = []
+    mode = ""  # "block" | "plain" | "nested"
+    parts: List[str] = []
 
     def flush() -> None:
-        nonlocal current_key, multiline_parts
-        if current_key and multiline_parts:
-            result[current_key] = " ".join(multiline_parts).strip()
+        nonlocal current_key, mode, parts
+        if current_key and parts:
+            joiner = ", " if mode == "nested" else " "
+            result[current_key] = joiner.join(parts).strip()
         current_key = None
-        multiline_parts = []
+        mode = ""
+        parts = []
 
     for line in lines[1:end_idx]:
         if not line.strip() or line.lstrip().startswith("#"):
             continue
+        stripped = line.strip()
         if line.startswith((" ", "\t")) and current_key:
-            multiline_parts.append(line.strip())
+            if mode == "block":
+                parts.append(stripped)
+            elif mode == "nested":
+                if stripped.startswith("- "):
+                    item = stripped[2:].strip().strip("\"'")
+                    if item:
+                        parts.append(item)
+                elif _FRONTMATTER_KEY_RE.match(stripped):
+                    mode = "mapping"
+                    parts = []
+                elif not parts:
+                    # Plain scalar starting on the next line (`description:\n  text`)
+                    mode = "plain"
+                    parts.append(stripped)
+            elif mode == "plain":
+                if stripped.startswith("- ") or _FRONTMATTER_KEY_RE.match(stripped):
+                    flush()
+                else:
+                    parts.append(stripped)
             continue
 
-        match = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", line)
-        if match:
+        match = _FRONTMATTER_KEY_RE.match(line)
+        if not match:
             flush()
-            key = match.group(1).strip().lower()
-            val = match.group(2).strip()
-            if val in (">", ">-", "|", "|-", ">+", "|+"):
-                current_key = key
-            else:
-                if (val.startswith('"') and val.endswith('"')) or (
-                    val.startswith("'") and val.endswith("'")
-                ):
-                    val = val[1:-1]
-                result[key] = val
-                current_key = key
-                multiline_parts = [val] if val else []
+            continue
+        flush()
+        key = match.group(1).strip().lower()
+        val = match.group(2).strip()
+        if val in _BLOCK_SCALAR_MARKERS:
+            current_key, mode = key, "block"
+        elif not val:
+            current_key, mode = key, "nested"
+        elif (val.startswith('"') and val.endswith('"') and len(val) >= 2) or (
+            val.startswith("'") and val.endswith("'") and len(val) >= 2
+        ):
+            result[key] = val[1:-1]
+        else:
+            result[key] = val
+            current_key, mode, parts = key, "plain", [val]
     flush()
     return result
 
@@ -357,10 +464,7 @@ def infer_unregistered_tool_kind(tool_dir: Path) -> str:
         manifest = tool_dir / manifest_name
         if not manifest.is_file():
             continue
-        try:
-            snippet = manifest.read_text(encoding="utf-8", errors="ignore")[:4096].lower()
-        except OSError:
-            continue
+        snippet = _read_head(manifest, MANIFEST_HEAD_CHARS).lower()
         if any(
             marker in snippet
             for marker in ("@modelcontextprotocol", "fastmcp", "mcp.server", "mcp server")
@@ -373,37 +477,45 @@ def infer_unregistered_tool_kind(tool_dir: Path) -> str:
     return "script"
 
 
-def load_registered_tools(registry_file: Path) -> List[Dict[str, Any]]:
-    """Load persistent tools.json (raising RegistryCorruptError if invalid) + tools/* dirs."""
+def _sorted_subdirs(directory: Path) -> List[Tuple[str, Path, bool]]:
+    """List visible child directories via os.scandir as (name, path, is_symlink), sorted by name."""
+    found: List[Tuple[str, Path, bool]] = []
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                try:
+                    if not entry.is_dir():
+                        continue
+                    is_link = entry.is_symlink()
+                except OSError:
+                    continue
+                found.append((entry.name, Path(entry.path), is_link))
+    except OSError:
+        return []
+    found.sort(key=lambda item: item[0])
+    return found
+
+
+def load_registered_tools(
+    registry_file: Path,
+    data: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Load persistent tools.json (raising RegistryCorruptError if invalid) + tools/* dirs.
+
+    `data` may carry an already parsed document to avoid re-reading the file.
+    """
     items: List[Dict[str, Any]] = []
-    if registry_file.exists():
-        if not registry_file.is_file():
-            raise RegistryCorruptError(
-                f"Registry path '{registry_file}' exists but is not a regular file."
-            )
-        try:
-            raw = registry_file.read_text(encoding="utf-8")
-            if not raw.strip():
-                raise RegistryCorruptError(f"Registry file '{registry_file}' is empty.")
-            data = json.loads(raw)
-        except (OSError, json.JSONDecodeError) as exc:
-            raise RegistryCorruptError(
-                f"Corrupt or unreadable registry at '{registry_file}': {exc}"
-            ) from exc
-
-        if not isinstance(data, dict) or not isinstance(data.get("tools"), list):
-            raise RegistryCorruptError(
-                f"Invalid schema in '{registry_file}': expected JSON object with 'tools' list."
-            )
-
-        for entry in data["tools"]:
-            if not isinstance(entry, dict):
-                raise RegistryCorruptError(
-                    f"Invalid tool entry in '{registry_file}': expected JSON object."
-                )
+    document = (
+        validate_registry_data(data, registry_file)
+        if data is not None
+        else read_registry_document(registry_file)
+    )
+    if document is not None:
+        for entry in document["tools"]:
             name = str(entry.get("name", "")).strip()
             if not name:
                 continue
+            raw_tags = entry.get("tags", [])
             items.append(
                 {
                     "name": name,
@@ -412,9 +524,9 @@ def load_registered_tools(registry_file: Path) -> List[Dict[str, Any]]:
                     "summary": str(entry.get("summary", "")).strip(),
                     "tags": sorted(
                         {
-                            str(t).strip()
-                            for t in entry.get("tags", [])
-                            if isinstance(t, str) and str(t).strip()
+                            t.strip()
+                            for t in (raw_tags if isinstance(raw_tags, list) else [])
+                            if isinstance(t, str) and t.strip()
                         }
                     ),
                     "source": "registry",
@@ -423,35 +535,24 @@ def load_registered_tools(registry_file: Path) -> List[Dict[str, Any]]:
 
     tools_dir = registry_file.parent / "tools"
     if tools_dir.is_dir():
-        known_names = {item["name"].lower() for item in items}
-        try:
-            children = sorted(tools_dir.iterdir())
-        except OSError:
-            children = []
-        for child in children:
-            if not child.is_dir() or child.name.startswith("."):
-                continue
-            if child.name.lower() in known_names:
+        known_names = {dedupe_key(item["name"]) for item in items}
+        for child_name, child, _ in _sorted_subdirs(tools_dir):
+            if child_name.startswith(".") or dedupe_key(child_name) in known_names:
                 continue
             inferred_kind = infer_unregistered_tool_kind(child)
             summary = f"Shared local {inferred_kind} in {tools_dir}"
             readme = child / "README.md"
             if readme.is_file():
-                try:
-                    for line in readme.read_text(encoding="utf-8", errors="ignore").splitlines():
-                        clean = line.lstrip("# ").strip()
-                        if clean:
-                            summary = clean[:160]
-                            break
-                except OSError:
-                    pass
+                first_line = _first_meaningful_line(_read_head(readme, README_HEAD_CHARS))
+                if first_line:
+                    summary = first_line[:160]
             items.append(
                 {
-                    "name": child.name,
+                    "name": child_name,
                     "kind": inferred_kind,
                     "path": str(child.resolve()),
                     "summary": summary,
-                    "tags": sorted(set(tokenize(child.name)) - MCP_NOISE_TOKENS),
+                    "tags": sorted(set(tokenize(child_name)) - MCP_NOISE_TOKENS),
                     "source": "registry-dir",
                 }
             )
@@ -477,68 +578,126 @@ def sanitize_mcp_url(raw_url: str) -> str:
     return "remote-endpoint"
 
 
+_PIP_SPECIFIER_RE = re.compile(r"[\[=<>!~]")
+
+
+def _strip_pkg_version(arg: str) -> str:
+    """`@scope/pkg@1.2.3` -> `@scope/pkg`, `pkg@latest` -> `pkg`, `pkg[extra]==1.0` -> `pkg`."""
+    if arg.startswith("@"):
+        base = "@" + arg[1:].split("@", 1)[0]
+    else:
+        base = arg.split("@", 1)[0]
+    return _PIP_SPECIFIER_RE.split(base, 1)[0]
+
+
+def _safe_package(candidate: str) -> Optional[str]:
+    value = candidate.strip()
+    lowered = value.lower()
+    for prefix in RUNTIME_SPECIFIER_PREFIXES:
+        if lowered.startswith(prefix):
+            value = value[len(prefix):]
+            break
+    base = _strip_pkg_version(value)
+    if SAFE_PACKAGE_RE.match(base) and not SECRET_PREFIX_RE.match(base):
+        return base
+    return None
+
+
+def _safe_script(arg: str) -> Optional[str]:
+    base_file = _PATH_SEP_RE.split(arg)[-1]
+    if (
+        base_file.lower().endswith(SAFE_SCRIPT_EXTS)
+        and len(base_file) <= 64
+        and not SECRET_PREFIX_RE.match(base_file)
+    ):
+        return base_file
+    return None
+
+
+def _safe_image(arg: str) -> Optional[str]:
+    """`ghcr.io/org/img:tag@sha256:...` -> `org/img`; registry host, tag, and digest are dropped."""
+    image = arg.strip().lower().split("@", 1)[0]
+    segments = image.split("/")
+    if ":" in segments[-1]:
+        segments[-1] = segments[-1].split(":", 1)[0]
+    if len(segments) > 1 and (
+        "." in segments[0] or ":" in segments[0] or segments[0] == "localhost"
+    ):
+        segments = segments[1:]
+    image = "/".join(segments)
+    if (
+        len(image) <= 80
+        and SAFE_IMAGE_RE.match(image)
+        and not any(SECRET_PREFIX_RE.match(seg) for seg in segments)
+    ):
+        return image
+    return None
+
+
 def sanitize_mcp_command(command: str, raw_args: Any) -> Tuple[str, List[str]]:
     """Allowlist-only command summary; never echoes arbitrary positional arguments or secrets."""
     raw_cmd = command.strip()
     if not raw_cmd:
         return "", []
-    # Normalize both POSIX and Windows path separators for binary basename
-    cmd_bin = re.split(r"[/\\]", raw_cmd)[-1]
+    # Normalize both POSIX and Windows path separators and Windows shims (npx.cmd, uvx.exe)
+    cmd_bin = _PATH_SEP_RE.split(raw_cmd)[-1]
     cmd_lower = cmd_bin.lower()
+    for suffix in WINDOWS_EXE_SUFFIXES:
+        if cmd_lower.endswith(suffix):
+            cmd_lower = cmd_lower[: -len(suffix)]
+            break
     args_list = [a for a in raw_args if isinstance(a, str)] if isinstance(raw_args, list) else []
 
-    safe_ident: Optional[str] = None
-    if cmd_lower in PACKAGE_LAUNCHERS:
-        idx = 0
-        while idx < len(args_list):
-            arg = args_list[idx].strip()
-            if arg in LAUNCHER_FLAGS_WITH_VALUE:
-                # For `uvx --from <pkg> <tool>`, inspect the package value safely
-                if idx + 1 < len(args_list):
-                    candidate = args_list[idx + 1].strip()
-                    base_pkg = candidate.split("@", 1)[0] if not candidate.startswith("@") else (
-                        "@" + candidate[1:].split("@", 1)[0]
-                    )
-                    if SAFE_PACKAGE_RE.match(base_pkg) and not SECRET_PREFIX_RE.match(base_pkg):
-                        safe_ident = base_pkg
-                        break
-                idx += 2
-                continue
-            if arg.startswith("-"):
-                idx += 1
-                continue
-            # Strip version specifier (e.g. `@scope/pkg@1.2.3` or `pkg@latest`)
-            if arg.startswith("@"):
-                parts = arg[1:].split("@", 1)
-                base_pkg = "@" + parts[0]
-            else:
-                base_pkg = arg.split("@", 1)[0]
-            if SAFE_PACKAGE_RE.match(base_pkg) and not SECRET_PREFIX_RE.match(base_pkg):
-                safe_ident = base_pkg
-            break
+    if cmd_lower in CONTAINER_RUNTIMES:
+        mode, value_flags = "container", CONTAINER_FLAGS_WITH_VALUE
+    elif cmd_lower in PACKAGE_LAUNCHERS:
+        mode, value_flags = "package", LAUNCHER_FLAGS_WITH_VALUE
     elif cmd_lower in SCRIPT_RUNTIMES:
-        for idx, raw_arg in enumerate(args_list):
-            arg = raw_arg.strip()
-            if arg == "-m" and idx + 1 < len(args_list):
+        mode, value_flags = "runtime", set()
+    else:
+        mode, value_flags = "", set()
+    subcommands = LAUNCHER_SUBCOMMANDS.get(cmd_lower, set())
+
+    safe_ident: Optional[str] = None
+    idx = 0
+    while mode and idx < len(args_list):
+        arg = args_list[idx].strip()
+        if mode == "runtime" and arg == "-m":
+            if idx + 1 < len(args_list):
                 mod = args_list[idx + 1].strip()
                 if SAFE_PY_MODULE_RE.match(mod) and not SECRET_PREFIX_RE.match(mod):
                     safe_ident = mod
-                break
-            if arg.startswith("-"):
-                continue
-            base_file = re.split(r"[/\\]", arg)[-1]
-            if (
-                base_file.lower().endswith(SAFE_SCRIPT_EXTS)
-                and len(base_file) <= 64
-                and not SECRET_PREFIX_RE.match(base_file)
-            ):
-                safe_ident = base_file
-            # Stop at the first positional argument; never inspect trailing args
             break
+        if arg.startswith("-"):
+            flag, has_eq, inline_val = arg.partition("=")
+            if mode == "package" and flag in LAUNCHER_PACKAGE_FLAGS:
+                # `uvx --from <pkg> <tool>` / `npx --package=@scope/pkg`
+                value = inline_val if has_eq else (
+                    args_list[idx + 1].strip() if idx + 1 < len(args_list) else ""
+                )
+                pkg = _safe_package(value) if value else None
+                if pkg:
+                    safe_ident = pkg
+                    break
+            idx += 2 if (flag in value_flags and not has_eq) else 1
+            continue
+        if arg.lower() in subcommands:
+            idx += 1
+            continue
+        if mode == "container":
+            safe_ident = _safe_image(arg)
+        elif mode == "package":
+            safe_ident = _safe_script(arg) or _safe_package(arg)
+        else:
+            safe_ident = _safe_script(arg) or (
+                _safe_package(arg) if arg.lower().startswith(RUNTIME_SPECIFIER_PREFIXES) else None
+            )
+        # Stop at the first positional argument; never inspect trailing args
+        break
 
     label = f"{cmd_bin} {safe_ident}".strip() if safe_ident else cmd_bin
     semantic_tokens: List[str] = []
-    for source in (cmd_bin if cmd_lower not in (PACKAGE_LAUNCHERS | SCRIPT_RUNTIMES) else "", safe_ident or ""):
+    for source in (cmd_bin if not mode else "", safe_ident or ""):
         for tok in tokenize(source):
             if tok not in MCP_NOISE_TOKENS and not SECRET_PREFIX_RE.match(tok):
                 semantic_tokens.append(tok)
@@ -564,6 +723,13 @@ def _build_mcp_entry(
             cmd_hint, extra_tokens = sanitize_mcp_command(
                 srv_cfg["command"], srv_cfg.get("args", [])
             )
+        elif isinstance(srv_cfg.get("command"), dict):
+            # Zed `context_servers.<name>.command = {"path": ..., "args": [...]}`
+            zed_cmd = srv_cfg["command"]
+            if isinstance(zed_cmd.get("path"), str) and zed_cmd["path"].strip():
+                cmd_hint, extra_tokens = sanitize_mcp_command(
+                    zed_cmd["path"], zed_cmd.get("args", [])
+                )
 
     clean_tags = sorted(
         {
@@ -591,19 +757,63 @@ def _is_same_or_subpath(child: Path, parent: Path) -> bool:
         return False
 
 
-def extract_mcp_entries_from_file(
+def _strip_jsonc(raw: str) -> str:
+    """Remove // and /* */ comments plus trailing commas outside of JSON strings."""
+    out: List[str] = []
+    i, n = 0, len(raw)
+    in_str = False
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(raw[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif raw.startswith("//", i):
+            nl = raw.find("\n", i)
+            i = n if nl == -1 else nl
+        elif raw.startswith("/*", i):
+            end = raw.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+        else:
+            out.append(ch)
+            i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
+def _read_json(path: Path, lenient: bool = True) -> Any:
+    """Parse a JSON file (JSONC tolerated when `lenient`); return None on any failure."""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        if not lenient:
+            return None
+    try:
+        return json.loads(_strip_jsonc(raw))
+    except json.JSONDecodeError:
+        return None
+
+
+def extract_mcp_entries_from_data(
+    data: Any,
     config_path: Path,
     source_label: str,
     project_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
-    """Extract MCP server metadata safely without leaking secrets or cross-project servers."""
-    if not config_path.is_file():
-        return []
-    try:
-        raw = config_path.read_text(encoding="utf-8", errors="ignore")
-        data = json.loads(raw)
-    except (OSError, json.JSONDecodeError):
-        return []
+    """Extract MCP server metadata from an already parsed config document."""
     if not isinstance(data, dict):
         return []
 
@@ -639,7 +849,7 @@ def extract_mcp_entries_from_file(
                     _build_mcp_entry(srv_name.strip(), srv_cfg, config_path, "project-mcp")
                 )
 
-    # 2. Top-level global/file MCP server maps
+    # 2. Top-level global/file MCP server maps (Zed uses `context_servers`)
     for key in ("mcpServers", "servers", "context_servers"):
         candidate = data.get(key)
         if not isinstance(candidate, dict):
@@ -655,43 +865,100 @@ def extract_mcp_entries_from_file(
     return discovered
 
 
+def extract_mcp_entries_from_file(
+    config_path: Path,
+    source_label: str,
+    project_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Extract MCP server metadata safely without leaking secrets or cross-project servers."""
+    if not config_path.is_file():
+        return []
+    return extract_mcp_entries_from_data(
+        _read_json(config_path), config_path, source_label, project_dir=project_dir
+    )
+
+
+_TOML_SECTION_RE = re.compile(
+    r"^\[\s*(?:mcp_servers|mcpServers)\.([A-Za-z0-9_-]+|\"[^\"]+\"|'[^']+')\s*\]$"
+)
+_TOML_OTHER_SECTION_RE = re.compile(r"^\[.*\]$")
+_TOML_STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'')
+
+
+def _strip_toml_comment(line: str) -> str:
+    """Drop a trailing `# comment` while respecting quoted strings (`url = "https://x/#frag"`)."""
+    quote: Optional[str] = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\" and quote == '"':
+                escaped = True
+            elif ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "#":
+            return line[:idx]
+    return line
+
+
+def _toml_bracket_depth(text: str) -> int:
+    depth = 0
+    for match in re.finditer(r'"(?:[^"\\]|\\.)*"|\'[^\']*\'|[\[\]]', text):
+        token = match.group(0)
+        if token == "[":
+            depth += 1
+        elif token == "]":
+            depth -= 1
+    return depth
+
+
 def _parse_toml_mcp_fallback(raw_toml: str) -> Dict[str, Dict[str, Any]]:
     """Zero-dependency fallback parser for `[mcp_servers.<name>]` in Codex config.toml."""
     servers: Dict[str, Dict[str, Any]] = {}
     current_srv: Optional[str] = None
-    section_re = re.compile(
-        r"^\[\s*(?:mcp_servers|mcpServers)\.([A-Za-z0-9_-]+|\"[^\"]+\"|'[^']+')\s*\]\s*$"
-    )
-    other_section_re = re.compile(r"^\[.*\]\s*$")
+    pending_args: Optional[str] = None
 
     for raw_line in raw_toml.splitlines():
-        line = raw_line.split("#", 1)[0].strip()
+        line = _strip_toml_comment(raw_line).strip()
+        if pending_args is not None:
+            pending_args += " " + line
+            if _toml_bracket_depth(pending_args) <= 0:
+                if current_srv is not None:
+                    servers[current_srv]["args"] = [
+                        m.group(1) if m.group(1) is not None else m.group(2)
+                        for m in _TOML_STRING_RE.finditer(pending_args)
+                    ]
+                pending_args = None
+            continue
         if not line:
             continue
-        sec_match = section_re.match(line)
+        sec_match = _TOML_SECTION_RE.match(line)
         if sec_match:
+            # Nested sub-tables like `[mcp_servers.foo.env]` fall through to "other section"
             name = sec_match.group(1).strip("\"'")
-            # Ignore nested sub-tables like `[mcp_servers.foo.env]`
             current_srv = name
             servers.setdefault(name, {})
             continue
-        if other_section_re.match(line):
+        if _TOML_OTHER_SECTION_RE.match(line):
             current_srv = None
             continue
         if current_srv is None or "=" not in line:
             continue
         key, val = [part.strip() for part in line.split("=", 1)]
         if key in ("command", "url", "httpUrl"):
-            if (val.startswith('"') and val.endswith('"')) or (
-                val.startswith("'") and val.endswith("'")
-            ):
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
                 servers[current_srv][key] = val[1:-1]
-        elif key == "args" and val.startswith("[") and val.endswith("]"):
-            parsed_args = [
-                m.group(1) or m.group(2)
-                for m in re.finditer(r'"([^"]*)"|\'([^\']*)\'', val[1:-1])
+        elif key == "args" and val.startswith("["):
+            if _toml_bracket_depth(val) > 0:
+                pending_args = val
+                continue
+            servers[current_srv]["args"] = [
+                m.group(1) if m.group(1) is not None else m.group(2)
+                for m in _TOML_STRING_RE.finditer(val)
             ]
-            servers[current_srv]["args"] = parsed_args
     return servers
 
 
@@ -726,19 +993,27 @@ def extract_mcp_entries_from_toml(toml_path: Path, source_label: str) -> List[Di
     return discovered
 
 
-def _plugin_declared_skill_dirs(directory: Path) -> Optional[List[Path]]:
-    """If `directory` is a plugin root with plugin.json, return its declared skill dirs."""
-    manifest_candidates = (
-        directory / ".claude-plugin" / "plugin.json",
-        directory / "plugin.json",
-    )
-    for manifest in manifest_candidates:
-        if not manifest.is_file():
+PLUGIN_MANIFEST_RELS: Tuple[Path, ...] = (Path(".claude-plugin") / "plugin.json", Path("plugin.json"))
+
+
+def _plugin_declared_skill_dirs(
+    directory: Path,
+    preloaded: Optional[Mapping[Path, Any]] = None,
+) -> Optional[List[Path]]:
+    """If `directory` is a plugin root with plugin.json, return its declared skill dirs.
+
+    `preloaded` maps manifest paths to already parsed JSON to avoid re-reading them.
+    """
+    for manifest_rel in PLUGIN_MANIFEST_RELS:
+        manifest = directory / manifest_rel
+        if preloaded is not None and manifest in preloaded:
+            data = preloaded[manifest]
+        elif manifest.is_file():
+            data = _read_json(manifest)
+            if data is None:
+                data = {}
+        else:
             continue
-        try:
-            data = json.loads(manifest.read_text(encoding="utf-8", errors="ignore"))
-        except (OSError, json.JSONDecodeError):
-            data = {}
         if not isinstance(data, dict):
             continue
         skills_field = data.get("skills")
@@ -757,11 +1032,17 @@ def _plugin_declared_skill_dirs(directory: Path) -> Optional[List[Path]]:
     return None
 
 
+def _frontmatter_tags(meta: Mapping[str, str]) -> Set[str]:
+    tags: Set[str] = set()
+    for key in ("tags", "keywords"):
+        raw = meta.get(key, "")
+        if raw:
+            tags.update(tokenize(raw))
+    return tags
+
+
 def _read_skill_entry(skill_file: Path, source_label: str) -> Dict[str, Any]:
-    try:
-        content = skill_file.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        content = ""
+    content = _read_head(skill_file, SKILL_HEAD_CHARS)
     meta = parse_frontmatter(content)
     name = meta.get("name") or skill_file.parent.name
     desc = meta.get("description", "").strip()
@@ -771,12 +1052,13 @@ def _read_skill_entry(skill_file: Path, source_label: str) -> Dict[str, Any]:
             if stripped and not stripped.startswith(("---", "#")):
                 desc = stripped
                 break
+    tags = (set(tokenize(name)) | _frontmatter_tags(meta)) - MCP_NOISE_TOKENS
     return {
         "name": name,
         "kind": "skill",
         "path": str(skill_file.resolve()),
         "summary": " ".join(desc.split())[:160] or f"Agent skill at {skill_file.parent.name}",
-        "tags": sorted(set(tokenize(name))),
+        "tags": sorted(tags),
         "source": source_label,
     }
 
@@ -791,14 +1073,8 @@ def discover_skills_in_dir(
     results: List[Dict[str, Any]] = []
     visited: Set[Path] = set()
 
-    def walk(current: Path, depth: int) -> None:
-        if depth > max_depth:
-            return
-        try:
-            resolved = current.resolve()
-        except OSError:
-            return
-        if resolved in visited:
+    def walk(current: Path, resolved: Path, depth: int) -> None:
+        if depth > max_depth or resolved in visited:
             return
         visited.add(resolved)
 
@@ -811,21 +1087,24 @@ def discover_skills_in_dir(
         if declared_dirs is not None:
             for s_dir in declared_dirs:
                 if s_dir.is_dir():
-                    walk(s_dir, depth + 1)
+                    walk(s_dir, s_dir, depth + 1)
             return
 
-        try:
-            entries = sorted(current.iterdir())
-        except OSError:
-            return
-        for entry in entries:
-            if not entry.is_dir():
+        for name, child, is_link in _sorted_subdirs(current):
+            if name.startswith(".") or name in SKIP_DIRS:
                 continue
-            if entry.name.startswith(".") or entry.name in SKIP_DIRS:
+            # Only symlinks need an extra resolve(); plain children inherit the parent's real path
+            try:
+                child_resolved = child.resolve() if is_link else resolved / name
+            except OSError:
                 continue
-            walk(entry, depth + 1)
+            walk(child, child_resolved, depth + 1)
 
-    walk(root_dir, 0)
+    try:
+        root_resolved = root_dir.resolve()
+    except OSError:
+        return []
+    walk(root_dir, root_resolved, 0)
     return results
 
 
@@ -845,10 +1124,7 @@ def _load_claude_enabled_plugins(
     for cfg_file in candidates:
         if not cfg_file.is_file():
             continue
-        try:
-            data = json.loads(cfg_file.read_text(encoding="utf-8", errors="ignore"))
-        except (OSError, json.JSONDecodeError):
-            continue
+        data = _read_json(cfg_file)
         if not isinstance(data, dict):
             continue
         enabled_obj = data.get("enabledPlugins")
@@ -875,13 +1151,16 @@ def discover_plugin_ecosystem(
     visited_dirs: Set[Path] = set()
     seen_mcp_files: Set[Path] = set()
 
-    def scan_plugin_root(plug_dir: Path, depth: int) -> None:
-        if depth > max_depth or not plug_dir.is_dir():
+    def scan_plugin_root(plug_dir: Path, depth: int, resolved: Optional[Path] = None) -> None:
+        if depth > max_depth:
             return
-        try:
-            resolved = plug_dir.resolve()
-        except OSError:
-            return
+        if resolved is None:
+            if not plug_dir.is_dir():
+                return
+            try:
+                resolved = plug_dir.resolve()
+            except OSError:
+                return
         if resolved in visited_dirs:
             return
         visited_dirs.add(resolved)
@@ -895,33 +1174,34 @@ def discover_plugin_ecosystem(
                     seen_mcp_files.add(mcp_resolved)
                     results.extend(extract_mcp_entries_from_file(mcp_candidate, mcp_label))
 
-        # Check inline or path-referenced mcpServers inside plugin.json / .claude-plugin/plugin.json
-        for manifest_rel in (Path(".claude-plugin") / "plugin.json", Path("plugin.json")):
+        # Inline or path-referenced mcpServers inside plugin.json / .claude-plugin/plugin.json.
+        # Each manifest is parsed exactly once and reused for skill-dir resolution.
+        parsed_manifests: Dict[Path, Any] = {}
+        for manifest_rel in PLUGIN_MANIFEST_RELS:
             manifest = plug_dir / manifest_rel
-            if manifest.is_file():
-                m_resolved = manifest.resolve()
-                if m_resolved not in seen_mcp_files:
-                    seen_mcp_files.add(m_resolved)
-                    results.extend(extract_mcp_entries_from_file(manifest, mcp_label))
-                    try:
-                        m_data = json.loads(manifest.read_text(encoding="utf-8", errors="ignore"))
-                    except (OSError, json.JSONDecodeError):
-                        m_data = {}
-                    if isinstance(m_data, dict):
-                        mcp_ref = m_data.get("mcpServers")
-                        ref_list = (
-                            [mcp_ref]
-                            if isinstance(mcp_ref, str)
-                            else (mcp_ref if isinstance(mcp_ref, list) else [])
-                        )
-                        for rel_mcp in ref_list:
-                            if isinstance(rel_mcp, str) and rel_mcp.strip():
-                                target_mcp = (plug_dir / rel_mcp.strip()).resolve()
-                                if target_mcp.is_file() and target_mcp not in seen_mcp_files:
-                                    seen_mcp_files.add(target_mcp)
-                                    results.extend(
-                                        extract_mcp_entries_from_file(target_mcp, mcp_label)
-                                    )
+            if not manifest.is_file():
+                continue
+            m_data = _read_json(manifest)
+            parsed_manifests[manifest] = m_data if m_data is not None else {}
+            m_resolved = manifest.resolve()
+            if m_resolved in seen_mcp_files:
+                continue
+            seen_mcp_files.add(m_resolved)
+            results.extend(extract_mcp_entries_from_data(m_data, manifest, mcp_label))
+            if not isinstance(m_data, dict):
+                continue
+            mcp_ref = m_data.get("mcpServers")
+            ref_list = (
+                [mcp_ref]
+                if isinstance(mcp_ref, str)
+                else (mcp_ref if isinstance(mcp_ref, list) else [])
+            )
+            for rel_mcp in ref_list:
+                if isinstance(rel_mcp, str) and rel_mcp.strip():
+                    target_mcp = (plug_dir / rel_mcp.strip()).resolve()
+                    if target_mcp.is_file() and target_mcp not in seen_mcp_files:
+                        seen_mcp_files.add(target_mcp)
+                        results.extend(extract_mcp_entries_from_file(target_mcp, mcp_label))
 
         # Check SKILL.md
         skill_file = plug_dir / "SKILL.md"
@@ -930,24 +1210,22 @@ def discover_plugin_ecosystem(
             return
 
         # If this is a plugin root with plugin.json, honor its declared skills path(s)
-        declared_skill_dirs = _plugin_declared_skill_dirs(plug_dir)
+        declared_skill_dirs = _plugin_declared_skill_dirs(plug_dir, preloaded=parsed_manifests)
         if declared_skill_dirs is not None:
             for s_dir in declared_skill_dirs:
                 if s_dir.is_dir():
                     results.extend(discover_skills_in_dir(s_dir, skill_label, max_depth=3))
             return
 
-        try:
-            children = sorted(plug_dir.iterdir())
-        except OSError:
-            return
-        for child in children:
-            if not child.is_dir():
-                continue
+        for name, child, is_link in _sorted_subdirs(plug_dir):
             # Never descend into uninstalled marketplace catalog folders
-            if child.name.startswith(".") or child.name in SKIP_DIRS or child.name == "marketplaces":
+            if name.startswith(".") or name in SKIP_DIRS or name == "marketplaces":
                 continue
-            scan_plugin_root(child, depth + 1)
+            try:
+                child_resolved = child.resolve() if is_link else resolved / name
+            except OSError:
+                continue
+            scan_plugin_root(child, depth + 1, child_resolved)
 
     # If installed_plugins.json exists (Claude Code), scan EXCLUSIVELY its active installPaths.
     # Do NOT fall through to walking plugins_root (which would expose uninstalled marketplaces/ or old cache/).
@@ -955,12 +1233,7 @@ def discover_plugin_ecosystem(
     if installed_manifest.is_file():
         enabled_flags = _load_claude_enabled_plugins(home_dir, project_dir)
         resolved_cwd = project_dir.resolve() if project_dir is not None else None
-        try:
-            inst_data = json.loads(
-                installed_manifest.read_text(encoding="utf-8", errors="ignore")
-            )
-        except (OSError, json.JSONDecodeError):
-            return []
+        inst_data = _read_json(installed_manifest)
         if not isinstance(inst_data, dict):
             return []
         plugins_map = inst_data.get("plugins", inst_data)
@@ -986,10 +1259,7 @@ def discover_plugin_ecosystem(
                     and resolved_cwd is not None
                 ):
                     try:
-                        scoped_proj = Path(
-                            os.path.abspath(os.path.expanduser(proj_path_raw))
-                        ).resolve()
-                        if not _is_same_or_subpath(resolved_cwd, scoped_proj):
+                        if not _is_same_or_subpath(resolved_cwd, abs_path(proj_path_raw)):
                             continue
                     except OSError:
                         continue
@@ -1011,31 +1281,41 @@ def discover_mcp_schema_dirs(mcp_root: Path, source_label: str) -> List[Dict[str
     if not mcp_root.is_dir():
         return []
     discovered: List[Dict[str, Any]] = []
-    try:
-        server_dirs = sorted(mcp_root.iterdir())
-    except OSError:
-        return []
-    for srv_dir in server_dirs:
-        if not srv_dir.is_dir() or srv_dir.name.startswith("."):
+    for srv_name, srv_dir, _ in _sorted_subdirs(mcp_root):
+        if srv_name.startswith("."):
             continue
+        tool_files: List[str] = []
         try:
-            tool_files = sorted(p.stem for p in srv_dir.glob("*.json") if p.is_file())
+            with os.scandir(srv_dir) as it:
+                for entry in it:
+                    if entry.name.lower().endswith(".json") and entry.is_file():
+                        tool_files.append(entry.name[:-5])
         except OSError:
-            tool_files = []
+            pass
+        tool_files.sort()
+        instructions = ""
+        instructions_file = srv_dir / "instructions.md"
+        if instructions_file.is_file():
+            instructions = _first_meaningful_line(_read_head(instructions_file, README_HEAD_CHARS))
+
         preview = ", ".join(tool_files[:6])
         more = f" (+{len(tool_files) - 6} more)" if len(tool_files) > 6 else ""
-        summary = (
-            f"Active MCP server exposing tools: {preview}{more}"
-            if preview
-            else f"Active MCP server ({srv_dir.name})"
-        )
-        tags = set(tokenize(srv_dir.name))
-        for tf in tool_files[:12]:
+        if instructions and preview:
+            summary = f"{instructions} | tools: {preview}{more}"
+        elif instructions:
+            summary = instructions
+        elif preview:
+            summary = f"Active MCP server exposing tools: {preview}{more}"
+        else:
+            summary = f"Active MCP server ({srv_name})"
+        # Index every exposed tool name (not just the alphabetically first few)
+        tags = set(tokenize(srv_name))
+        for tf in tool_files[:MAX_SCHEMA_TOOL_FILES]:
             tags.update(tokenize(tf))
         tags -= MCP_NOISE_TOKENS
         discovered.append(
             {
-                "name": srv_dir.name,
+                "name": srv_name,
                 "kind": "mcp",
                 "path": str(srv_dir.resolve()),
                 "summary": summary[:160],
@@ -1046,6 +1326,20 @@ def discover_mcp_schema_dirs(mcp_root: Path, source_label: str) -> List[Dict[str
     return discovered
 
 
+def _platform_config_base(
+    home_dir: Path,
+    sys_platform: str,
+    env: Mapping[str, str],
+) -> Path:
+    if sys_platform.startswith("win"):
+        appdata_raw = env.get("APPDATA", "").strip()
+        return Path(appdata_raw) if appdata_raw else (home_dir / "AppData" / "Roaming")
+    if sys_platform == "darwin":
+        return home_dir / "Library" / "Application Support"
+    xdg_raw = env.get("XDG_CONFIG_HOME", "").strip()
+    return Path(xdg_raw) if xdg_raw else (home_dir / ".config")
+
+
 def platform_app_config_paths(
     home_dir: Path,
     sys_platform: str = sys.platform,
@@ -1053,18 +1347,69 @@ def platform_app_config_paths(
 ) -> Tuple[Path, Path]:
     """Return OS-native (claude_desktop_config, vscode_user_mcp_config) paths."""
     env = os.environ if environ is None else environ
-    if sys_platform.startswith("win"):
-        appdata_raw = env.get("APPDATA", "").strip()
-        base = Path(appdata_raw) if appdata_raw else (home_dir / "AppData" / "Roaming")
-    elif sys_platform == "darwin":
-        base = home_dir / "Library" / "Application Support"
-    else:
-        xdg_raw = env.get("XDG_CONFIG_HOME", "").strip()
-        base = Path(xdg_raw) if xdg_raw else (home_dir / ".config")
+    base = _platform_config_base(home_dir, sys_platform, env)
+    return base / "Claude" / "claude_desktop_config.json", base / "Code" / "User" / "mcp.json"
 
-    claude_desktop = base / "Claude" / "claude_desktop_config.json"
-    vscode_mcp = base / "Code" / "User" / "mcp.json"
-    return claude_desktop, vscode_mcp
+
+def platform_extra_mcp_configs(
+    home_dir: Path,
+    sys_platform: str = sys.platform,
+    environ: Optional[Mapping[str, str]] = None,
+) -> List[Path]:
+    """VS Code Insiders user mcp.json and Zed settings.json (`context_servers`)."""
+    env = os.environ if environ is None else environ
+    base = _platform_config_base(home_dir, sys_platform, env)
+    paths = [base / "Code - Insiders" / "User" / "mcp.json"]
+    if sys_platform.startswith("win"):
+        paths.append(base / "Zed" / "settings.json")
+    else:
+        # Zed uses ~/.config/zed on both Linux (XDG) and macOS
+        xdg_raw = env.get("XDG_CONFIG_HOME", "").strip()
+        zed_base = Path(xdg_raw) if (xdg_raw and sys_platform != "darwin") else home_dir / ".config"
+        paths.append(zed_base / "zed" / "settings.json")
+    return paths
+
+
+def project_search_roots(project_dir: Path, home_dir: Optional[Path] = None) -> List[Path]:
+    """Return [project_dir, ..., repo_root] when project_dir sits inside a git repository.
+
+    Lets a scan started from `apps/web/` still see the repo root's `.mcp.json` and
+    `.agents/skills`. The walk never climbs into (or past) the home directory.
+    """
+    roots: List[Path] = [project_dir]
+    current = project_dir
+    while True:
+        if (current / ".git").exists():
+            return roots
+        parent = current.parent
+        if parent == current or (home_dir is not None and parent == home_dir):
+            break
+        current = parent
+        roots.append(current)
+    return [project_dir]
+
+
+PROJECT_MCP_JSON_RELS: Tuple[Tuple[str, ...], ...] = (
+    (".mcp.json",),
+    ("mcp_config.json",),
+    (".cursor", "mcp.json"),
+    (".vscode", "mcp.json"),
+    (".gemini", "settings.json"),
+    (".zed", "settings.json"),
+)
+
+PROJECT_SKILL_RELS: Tuple[Tuple[str, ...], ...] = (
+    (".agents", "skills"),
+    (".agent", "skills"),
+    ("_agents", "skills"),
+    ("_agent", "skills"),
+    (".claude", "skills"),
+    (".cursor", "skills"),
+    (".codex", "skills"),
+    (".github", "skills"),
+    (".windsurf", "skills"),
+    ("skills",),
+)
 
 
 def default_discovery_targets(
@@ -1076,45 +1421,48 @@ def default_discovery_targets(
     claude_desktop_cfg, vscode_user_mcp = platform_app_config_paths(
         home_dir, sys_platform=sys_platform, environ=environ
     )
+    roots = project_search_roots(project_dir, home_dir)
 
     mcp_json_files: List[Tuple[Path, str]] = [
-        (project_dir / ".mcp.json", "project-mcp"),
-        (project_dir / "mcp_config.json", "project-mcp"),
-        (project_dir / ".cursor" / "mcp.json", "project-mcp"),
-        (project_dir / ".vscode" / "mcp.json", "project-mcp"),
-        (project_dir / ".gemini" / "settings.json", "project-mcp"),
-        (home_dir / ".claude.json", "user-mcp"),
-        (claude_desktop_cfg, "user-mcp"),
-        (home_dir / ".cursor" / "mcp.json", "user-mcp"),
-        (home_dir / ".codeium" / "windsurf" / "mcp_config.json", "user-mcp"),
-        (home_dir / ".gemini" / "config" / "mcp_config.json", "user-mcp"),
-        (home_dir / ".gemini" / "antigravity" / "mcp_config.json", "user-mcp"),
-        (home_dir / ".gemini" / "antigravity-cli" / "mcp_config.json", "user-mcp"),
-        (home_dir / ".gemini" / "settings.json", "user-mcp"),
-        (vscode_user_mcp, "user-mcp"),
+        (root.joinpath(*rel), "project-mcp") for root in roots for rel in PROJECT_MCP_JSON_RELS
     ]
+    mcp_json_files.extend(
+        [
+            (home_dir / ".claude.json", "user-mcp"),
+            (claude_desktop_cfg, "user-mcp"),
+            (home_dir / ".cursor" / "mcp.json", "user-mcp"),
+            (home_dir / ".codeium" / "windsurf" / "mcp_config.json", "user-mcp"),
+            (home_dir / ".gemini" / "config" / "mcp_config.json", "user-mcp"),
+            (home_dir / ".gemini" / "antigravity" / "mcp_config.json", "user-mcp"),
+            (home_dir / ".gemini" / "antigravity-cli" / "mcp_config.json", "user-mcp"),
+            (home_dir / ".gemini" / "settings.json", "user-mcp"),
+            (vscode_user_mcp, "user-mcp"),
+        ]
+    )
+    mcp_json_files.extend(
+        (path, "user-mcp")
+        for path in platform_extra_mcp_configs(home_dir, sys_platform=sys_platform, environ=environ)
+    )
 
     mcp_toml_files: List[Tuple[Path, str]] = [
-        (project_dir / ".codex" / "config.toml", "project-mcp"),
-        (home_dir / ".codex" / "config.toml", "user-mcp"),
+        (root / ".codex" / "config.toml", "project-mcp") for root in roots
     ]
+    mcp_toml_files.append((home_dir / ".codex" / "config.toml", "user-mcp"))
 
     skill_dirs: List[Tuple[Path, str]] = [
-        (project_dir / ".agents" / "skills", "project-skill"),
-        (project_dir / ".agent" / "skills", "project-skill"),
-        (project_dir / ".claude" / "skills", "project-skill"),
-        (project_dir / ".cursor" / "skills", "project-skill"),
-        (project_dir / ".codex" / "skills", "project-skill"),
-        (project_dir / ".github" / "skills", "project-skill"),
-        (project_dir / ".windsurf" / "skills", "project-skill"),
-        (project_dir / "skills", "project-skill"),
-        (home_dir / ".agents" / "skills", "user-skill"),
-        (home_dir / ".claude" / "skills", "user-skill"),
-        (home_dir / ".cursor" / "skills", "user-skill"),
-        (home_dir / ".codex" / "skills", "user-skill"),
-        (home_dir / ".gemini" / "config" / "skills", "user-skill"),
-        (home_dir / ".gemini" / "antigravity-cli" / "builtin" / "skills", "builtin-skill"),
+        (root.joinpath(*rel), "project-skill") for root in roots for rel in PROJECT_SKILL_RELS
     ]
+    skill_dirs.extend(
+        [
+            (home_dir / ".agents" / "skills", "user-skill"),
+            (home_dir / ".claude" / "skills", "user-skill"),
+            (home_dir / ".cursor" / "skills", "user-skill"),
+            (home_dir / ".codex" / "skills", "user-skill"),
+            (home_dir / ".windsurf" / "skills", "user-skill"),
+            (home_dir / ".gemini" / "config" / "skills", "user-skill"),
+            (home_dir / ".gemini" / "antigravity-cli" / "builtin" / "skills", "builtin-skill"),
+        ]
+    )
 
     plugin_roots: List[Tuple[Path, str]] = [
         (home_dir / ".claude" / "plugins", "user-plugin-skill"),
@@ -1135,6 +1483,26 @@ def default_discovery_targets(
     }
 
 
+def _collect_custom_json(target: Path, project_dir: Optional[Path]) -> List[Dict[str, Any]]:
+    """Parse a custom .json path once and route it as tools.json or as an MCP config."""
+    is_registry_name = target.name == "tools.json"
+    try:
+        raw = target.read_text(encoding="utf-8", errors="ignore")
+        data = json.loads(raw)
+    except (OSError, json.JSONDecodeError) as exc:
+        if is_registry_name:
+            raise RegistryCorruptError(f"Corrupt custom registry at '{target}': {exc}") from exc
+        data = _read_json(target)
+        if data is None:
+            return []
+    if isinstance(data, dict) and isinstance(data.get("tools"), list):
+        reg_items = load_registered_tools(target, data=data)
+        for item in reg_items:
+            item["source"] = "custom-path"
+        return reg_items
+    return extract_mcp_entries_from_data(data, target, "custom-mcp", project_dir=project_dir)
+
+
 def collect_custom_paths(
     extra_paths: Sequence[str],
     project_dir: Optional[Path] = None,
@@ -1153,24 +1521,7 @@ def collect_custom_paths(
             if suffix == ".toml":
                 discovered.extend(extract_mcp_entries_from_toml(target, "custom-mcp"))
             elif suffix == ".json":
-                # Peek top-level keys to decide whether it's tools.json vs MCP config
-                try:
-                    peek = json.loads(target.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError) as exc:
-                    if target.name == "tools.json":
-                        raise RegistryCorruptError(
-                            f"Corrupt custom registry at '{target}': {exc}"
-                        ) from exc
-                    continue
-                if isinstance(peek, dict) and isinstance(peek.get("tools"), list):
-                    reg_items = load_registered_tools(target)
-                    for item in reg_items:
-                        item["source"] = "custom-path"
-                    discovered.extend(reg_items)
-                else:
-                    discovered.extend(
-                        extract_mcp_entries_from_file(target, "custom-mcp", project_dir=project_dir)
-                    )
+                discovered.extend(_collect_custom_json(target, project_dir))
         elif target.is_dir():
             discovered.extend(
                 discover_plugin_ecosystem(
@@ -1211,16 +1562,20 @@ def deduplicate_tools(
     entries: Iterable[Dict[str, Any]],
     include_self: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Merge duplicate discoveries, preferring explicit registry & project-scoped entries."""
+    """Merge duplicate discoveries, preferring explicit registry & project-scoped entries.
+
+    Identity is separator-insensitive, so `yt-transcript` and `yt_transcript` merge.
+    """
     merged: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for item in entries:
         name = item.get("name", "").strip()
         kind = item.get("kind", "script").strip().lower()
         if not name:
             continue
-        if not include_self and name.lower() == "reuse-guard" and kind == "skill":
+        name_key = dedupe_key(name)
+        if not include_self and name_key == "reuse-guard" and kind == "skill":
             continue
-        key = (kind, name.lower())
+        key = (kind, name_key)
         if key not in merged:
             merged[key] = dict(item)
         else:
@@ -1245,10 +1600,66 @@ def deduplicate_tools(
     return list(merged.values())
 
 
-def score_tool(query_tokens: Sequence[str], tool: Dict[str, Any]) -> float:
+class PreparedToken:
+    """Query token with its stem, synonym expansion, and a reusable fuzzy matcher."""
+
+    __slots__ = ("token", "stem", "synonyms", "synonym_stems", "matcher")
+
+    def __init__(self, token: str) -> None:
+        self.token = token
+        self.stem = stem_token(token)
+        self.synonyms = expand_token(token)
+        self.synonym_stems = {stem_token(s) for s in self.synonyms}
+        self.matcher: Optional[difflib.SequenceMatcher] = None
+        if len(token) >= 5:
+            # seq2 is the side difflib caches; set it once per query token
+            self.matcher = difflib.SequenceMatcher(None, autojunk=False)
+            self.matcher.set_seq2(token)
+
+
+def prepare_query(query_tokens: Sequence[str]) -> List[PreparedToken]:
+    return [PreparedToken(tok) for tok in query_tokens]
+
+
+FUZZY_MIN_RATIO = 0.80
+
+
+def _fuzzy_ratio(prepared: PreparedToken, candidate: str) -> float:
+    """difflib ratio with O(1) length pruning and quick upper bounds before the O(n*m) pass."""
+    matcher = prepared.matcher
+    q_len, c_len = len(prepared.token), len(candidate)
+    if matcher is None or c_len < 5 or prepared.token[0] != candidate[0]:
+        return 0.0
+    # ratio = 2*M/(L1+L2) and M <= min(L1, L2)
+    if 2.0 * min(q_len, c_len) / (q_len + c_len) < FUZZY_MIN_RATIO:
+        return 0.0
+    matcher.set_seq1(candidate)
+    if matcher.quick_ratio() < FUZZY_MIN_RATIO:
+        return 0.0
+    return matcher.ratio()
+
+
+def _aggregate_scores(per_token_scores: Sequence[float]) -> float:
+    """Mean score; long (4+ token) queries weight their best-matching terms more heavily."""
+    count = len(per_token_scores)
+    mean = sum(per_token_scores) / count
+    if count < 4:
+        return mean
+    ranked = sorted(per_token_scores, reverse=True)
+    head_size = max(2, (count + 1) // 2)
+    head_mean = sum(ranked[:head_size]) / head_size
+    return 0.6 * head_mean + 0.4 * mean
+
+
+def score_tool(
+    query_tokens: Sequence[str],
+    tool: Dict[str, Any],
+    prepared: Optional[Sequence[PreparedToken]] = None,
+) -> float:
     """Compute lexical retrieval score (0.0-1.0) for candidate ranking."""
     if not query_tokens:
         return 1.0
+    prepared_tokens = prepared if prepared is not None else prepare_query(query_tokens)
 
     name_tokens = set(tokenize(tool.get("name", "")))
     tag_tokens: Set[str] = set()
@@ -1260,7 +1671,8 @@ def score_tool(query_tokens: Sequence[str], tool: Dict[str, Any]) -> float:
     name_stems = {stem_token(t) for t in name_tokens}
     tag_stems = {stem_token(t) for t in tag_tokens}
     summary_stems = {stem_token(t) for t in summary_tokens}
-    all_tool_tokens = name_tokens | tag_tokens | summary_tokens
+    strong_tokens = name_tokens | tag_tokens
+    all_tool_tokens = strong_tokens | summary_tokens
 
     if not all_tool_tokens:
         return 0.0
@@ -1268,10 +1680,9 @@ def score_tool(query_tokens: Sequence[str], tool: Dict[str, Any]) -> float:
     per_token_scores: List[float] = []
     matched_count = 0
 
-    for q_tok in query_tokens:
-        q_stem = stem_token(q_tok)
-        synonyms = expand_token(q_tok)
-        synonym_stems = {stem_token(s) for s in synonyms}
+    for pq in prepared_tokens:
+        q_tok, q_stem = pq.token, pq.stem
+        synonyms, synonym_stems = pq.synonyms, pq.synonym_stems
 
         best = 0.0
         # 1. Exact or stemmed match
@@ -1288,30 +1699,24 @@ def score_tool(query_tokens: Sequence[str], tool: Dict[str, Any]) -> float:
             best = 0.85
         elif (synonyms & summary_tokens) or (synonym_stems & summary_stems):
             best = 0.68
-        else:
+        elif len(q_tok) >= 5:
             # 3. Prefix/substring (>= 5 chars) or strict difflib typo tolerance
             for candidate in all_tool_tokens:
-                if len(q_tok) >= 5 and len(candidate) >= 5 and (
-                    candidate.startswith(q_tok) or q_tok.startswith(candidate)
-                ):
-                    weight = 0.78 if candidate in (name_tokens | tag_tokens) else 0.58
-                    best = max(best, weight)
+                if len(candidate) < 5:
                     continue
-                if (
-                    len(q_tok) >= 5
-                    and len(candidate) >= 5
-                    and q_tok[0] == candidate[0]
-                ):
-                    ratio = difflib.SequenceMatcher(None, q_tok, candidate).ratio()
-                    if ratio >= 0.80:
-                        weight = 0.76 if candidate in (name_tokens | tag_tokens) else 0.56
-                        best = max(best, round(ratio * weight, 3))
+                if candidate.startswith(q_tok) or q_tok.startswith(candidate):
+                    best = max(best, 0.78 if candidate in strong_tokens else 0.58)
+                    continue
+                ratio = _fuzzy_ratio(pq, candidate)
+                if ratio >= FUZZY_MIN_RATIO:
+                    weight = 0.76 if candidate in strong_tokens else 0.56
+                    best = max(best, round(ratio * weight, 3))
 
         if best >= 0.55:
             matched_count += 1
         per_token_scores.append(best)
 
-    avg_score = sum(per_token_scores) / len(query_tokens)
+    avg_score = _aggregate_scores(per_token_scores)
     if len(query_tokens) == 1:
         # Preserve exact/synonym hits in name or tags (>= 0.85); damp summary-only/fuzzy single-word hits
         single = avg_score if avg_score >= 0.85 else (avg_score * 0.80)
@@ -1368,7 +1773,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--kind",
-        choices=("mcp", "skill", "script", "cli", "workflow"),
+        choices=VALID_KINDS,
         help="Filter results by tool kind",
     )
     parser.add_argument(
@@ -1427,6 +1832,54 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _registry_error_exit(exc: RegistryCorruptError, output_format: str) -> int:
+    """Report a corrupt registry consistently (stdout payload + stderr) and return exit code 2."""
+    if output_format == "table":
+        print(f"ERROR: {exc}", file=sys.stdout)
+    else:
+        err_payload = {
+            "status": "error",
+            "registry_error": str(exc),
+            "hint": "Fix or restore tools.json (or pass --allow-corrupt-registry to scan other sources anyway).",
+            "matches": [],
+        }
+        print(json.dumps(err_payload, ensure_ascii=False))
+    print(f"ERROR: {exc}", file=sys.stderr)
+    return 2
+
+
+def scan_default_targets(project_dir: Path, home_dir: Path) -> List[Dict[str, Any]]:
+    """Run every default discovery target once (deduplicated by resolved path)."""
+    targets = default_discovery_targets(project_dir, home_dir)
+    handlers: Dict[str, Callable[[Path, str], List[Dict[str, Any]]]] = {
+        "mcp_json": lambda path, label: extract_mcp_entries_from_file(
+            path, label, project_dir=project_dir
+        ),
+        "mcp_toml": extract_mcp_entries_from_toml,
+        "skills": discover_skills_in_dir,
+        "plugins": lambda path, label: discover_plugin_ecosystem(
+            path,
+            skill_label=label,
+            mcp_label="plugin-mcp",
+            home_dir=home_dir,
+            project_dir=project_dir,
+        ),
+        "mcp_schemas": discover_mcp_schema_dirs,
+    }
+    entries: List[Dict[str, Any]] = []
+    seen_paths: Set[Path] = set()
+    for group, handler in handlers.items():
+        for target_path, label in targets[group]:
+            if not target_path.exists():
+                continue
+            resolved = target_path.resolve()
+            if resolved in seen_paths:
+                continue
+            seen_paths.add(resolved)
+            entries.extend(handler(target_path, label))
+    return entries
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1435,7 +1888,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error("Provide --query '<keywords>' or pass --list-all.")
 
     registry_file = resolve_registry_file(args.registry)
-    project_dir = Path(os.path.abspath(os.path.expanduser(args.project_dir))).resolve()
+    project_dir = abs_path(args.project_dir)
     raw_entries: List[Dict[str, Any]] = []
     warnings: List[str] = []
 
@@ -1443,82 +1896,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         raw_entries.extend(load_registered_tools(registry_file))
     except RegistryCorruptError as exc:
         if not args.allow_corrupt_registry:
-            err_payload = {
-                "status": "error",
-                "registry_error": str(exc),
-                "hint": "Fix or restore tools.json (or pass --allow-corrupt-registry to scan other sources anyway).",
-                "matches": [],
-            }
-            if args.format == "table":
-                print(f"ERROR: {exc}", file=sys.stdout)
-            else:
-                print(json.dumps(err_payload, ensure_ascii=False))
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return 2
+            return _registry_error_exit(exc, args.format)
         warnings.append(str(exc))
 
     if not args.no_default_paths:
-        home_dir = Path.home()
-        targets = default_discovery_targets(project_dir, home_dir)
-        seen_paths: Set[Path] = set()
-
-        for cfg_path, label in targets["mcp_json"]:
-            resolved = cfg_path.resolve() if cfg_path.exists() else cfg_path
-            if resolved in seen_paths:
-                continue
-            seen_paths.add(resolved)
-            raw_entries.extend(
-                extract_mcp_entries_from_file(cfg_path, label, project_dir=project_dir)
-            )
-
-        for toml_path, label in targets["mcp_toml"]:
-            resolved = toml_path.resolve() if toml_path.exists() else toml_path
-            if resolved in seen_paths:
-                continue
-            seen_paths.add(resolved)
-            raw_entries.extend(extract_mcp_entries_from_toml(toml_path, label))
-
-        for s_dir, label in targets["skills"]:
-            resolved = s_dir.resolve() if s_dir.exists() else s_dir
-            if resolved in seen_paths:
-                continue
-            seen_paths.add(resolved)
-            raw_entries.extend(discover_skills_in_dir(s_dir, label))
-
-        for p_root, label in targets["plugins"]:
-            resolved = p_root.resolve() if p_root.exists() else p_root
-            if resolved in seen_paths:
-                continue
-            seen_paths.add(resolved)
-            raw_entries.extend(
-                discover_plugin_ecosystem(
-                    p_root,
-                    skill_label=label,
-                    mcp_label="plugin-mcp",
-                    home_dir=home_dir,
-                    project_dir=project_dir,
-                )
-            )
-
-        for schema_dir, label in targets["mcp_schemas"]:
-            resolved = schema_dir.resolve() if schema_dir.exists() else schema_dir
-            if resolved in seen_paths:
-                continue
-            seen_paths.add(resolved)
-            raw_entries.extend(discover_mcp_schema_dirs(schema_dir, label))
+        raw_entries.extend(scan_default_targets(project_dir, Path.home()))
 
     try:
         raw_entries.extend(collect_custom_paths(args.extra_path, project_dir=project_dir))
     except RegistryCorruptError as exc:
         if not args.allow_corrupt_registry:
-            err_payload = {
-                "status": "error",
-                "registry_error": str(exc),
-                "matches": [],
-            }
-            print(json.dumps(err_payload, ensure_ascii=False))
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return 2
+            return _registry_error_exit(exc, args.format)
         warnings.append(str(exc))
 
     query_lower = args.query.strip().lower()
@@ -1529,10 +1917,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         catalog = [item for item in catalog if item.get("kind") == args.kind]
 
     query_tokens = tokenize(args.query, drop_stopwords=True)
+    prepared = prepare_query(query_tokens)
     scored: List[Dict[str, Any]] = []
 
     for item in catalog:
-        score = score_tool(query_tokens, item) if query_tokens else 1.0
+        score = score_tool(query_tokens, item, prepared=prepared) if query_tokens else 1.0
         if query_tokens and score < args.min_score:
             continue
         compact_entry: Dict[str, Any] = {

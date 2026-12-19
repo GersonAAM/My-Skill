@@ -19,7 +19,24 @@ import sys
 import tempfile
 import time
 from typing import Any, Dict, Iterator, List, Optional
-import unicodedata
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from _common import (  # noqa: E402
+    SCHEMA_VERSION,
+    VALID_KINDS,
+    VALID_ORIGINS,
+    RegistryCorruptError,
+    abs_path,
+    find_secret_like,
+    normalize_slug,
+    normalize_tags,
+    read_registry_document,
+    resolve_registry_path,
+    safe_slug,
+)
 
 try:
     import fcntl  # type: ignore[attr-defined]
@@ -31,10 +48,6 @@ try:
 except ImportError:  # pragma: no cover - POSIX
     msvcrt = None  # type: ignore[assignment]
 
-SCHEMA_VERSION = 1
-VALID_KINDS = ("mcp", "skill", "script", "cli", "workflow")
-VALID_ORIGINS = ("built", "installed", "forked")
-SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 EXTERNAL_REF_PATTERN = re.compile(
     r"^(?:https?://|[a-zA-Z][a-zA-Z0-9+.-]*://|(?:gh|github|npm|pypi|cargo):)",
     re.IGNORECASE,
@@ -45,40 +58,6 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def fold_accents(text: str) -> str:
-    normalized = unicodedata.normalize("NFKD", text)
-    return "".join(ch for ch in normalized if not unicodedata.combining(ch))
-
-
-def normalize_slug(raw_name: str) -> str:
-    folded = fold_accents(raw_name.strip().lower())
-    slug = re.sub(r"[^a-z0-9._-]+", "-", folded).strip("-._")
-    if not slug or not SLUG_PATTERN.match(slug):
-        raise ValueError(
-            f"Invalid tool name '{raw_name}'. Must contain alphanumeric characters."
-        )
-    return slug
-
-
-def safe_slug(raw_name: str) -> str:
-    try:
-        return normalize_slug(raw_name)
-    except ValueError:
-        return raw_name.strip().lower()
-
-
-def normalize_tags(raw_tags: str) -> List[str]:
-    if not raw_tags:
-        return []
-    tags = set()
-    for part in re.split(r"[,;]+", raw_tags):
-        cleaned = re.sub(r"\s+", "-", fold_accents(part.strip().lower()))
-        cleaned = re.sub(r"[^a-z0-9._+-]", "", cleaned).strip("-._")
-        if cleaned:
-            tags.add(cleaned)
-    return sorted(tags)
-
-
 def normalize_path_or_ref(raw_path: str) -> str:
     """Resolve local relative/tilde paths to absolute paths; preserve explicit URIs."""
     value = raw_path.strip()
@@ -86,23 +65,7 @@ def normalize_path_or_ref(raw_path: str) -> str:
         raise ValueError("Path or external reference cannot be empty.")
     if EXTERNAL_REF_PATTERN.match(value):
         return value
-    abs_expanded = os.path.abspath(os.path.expanduser(value))
-    return str(Path(abs_expanded).resolve())
-
-
-def resolve_registry_path(explicit_path: Optional[str] = None) -> Path:
-    if explicit_path:
-        return Path(os.path.abspath(os.path.expanduser(explicit_path))).resolve()
-    env_file = os.environ.get("AGENT_REGISTRY_FILE", "").strip()
-    if env_file:
-        return Path(os.path.abspath(os.path.expanduser(env_file))).resolve()
-    env_home = os.environ.get("AGENT_REGISTRY_HOME", "").strip()
-    base_dir = (
-        Path(os.path.abspath(os.path.expanduser(env_home)))
-        if env_home
-        else Path.home() / ".agent-registry"
-    )
-    return Path(os.path.abspath(str(base_dir / "tools.json"))).resolve()
+    return str(abs_path(value))
 
 
 @contextmanager
@@ -184,32 +147,38 @@ def registry_lock(registry_path: Path, timeout_sec: float = 10.0) -> Iterator[No
 
 
 def load_registry(registry_path: Path) -> Dict[str, Any]:
-    if not registry_path.exists():
+    """Load tools.json, failing loudly (RegistryCorruptError) on any schema violation.
+
+    Invalid entries are never dropped silently: rewriting the file would destroy them.
+    """
+    data = read_registry_document(registry_path)
+    if data is None:
         return {
             "schema_version": SCHEMA_VERSION,
             "updated_at": utc_now_iso(),
             "tools": [],
         }
     try:
-        raw = registry_path.read_text(encoding="utf-8")
-        if not raw.strip():
-            raise RuntimeError(f"Registry file '{registry_path}' is empty.")
-        data = json.loads(raw)
-    except (OSError, json.JSONDecodeError) as exc:
-        raise RuntimeError(
-            f"Failed to read registry at '{registry_path}': {exc}"
+        schema_version = int(data.get("schema_version", SCHEMA_VERSION))
+    except (TypeError, ValueError) as exc:
+        raise RegistryCorruptError(
+            f"Invalid 'schema_version' in '{registry_path}': {exc}"
         ) from exc
-
-    if not isinstance(data, dict):
-        raise RuntimeError(f"Registry at '{registry_path}' must be a JSON object.")
-    tools = data.get("tools", [])
-    if not isinstance(tools, list):
-        raise RuntimeError(f"Registry field 'tools' at '{registry_path}' must be a list.")
     return {
-        "schema_version": int(data.get("schema_version", SCHEMA_VERSION)),
+        "schema_version": schema_version,
         "updated_at": str(data.get("updated_at", utc_now_iso())),
-        "tools": [t for t in tools if isinstance(t, dict)],
+        "tools": list(data["tools"]),
     }
+
+
+def _reject_secrets(field: str, value: str) -> None:
+    leaked = find_secret_like(value)
+    if leaked:
+        preview = leaked[:6] + "..."
+        raise ValueError(
+            f"Refusing to store {field}: it appears to contain a credential ('{preview}'). "
+            "Reference an environment variable name instead."
+        )
 
 
 def _save_registry_atomic_unlocked(registry_path: Path, payload: Dict[str, Any]) -> None:
@@ -267,12 +236,20 @@ def upsert_tool(
     summary: Optional[str] = None,
     tags: str = "",
     origin: Optional[str] = None,
-    usage: str = "",
+    usage: Optional[str] = None,
     merge_tags: bool = True,
 ) -> Dict[str, Any]:
+    """Create or partially update an entry.
+
+    `usage=None` preserves the stored usage; `usage=""` clears it.
+    """
     slug = normalize_slug(name)
     tag_list = normalize_tags(tags)
     warnings: List[str] = []
+    if summary is not None:
+        _reject_secrets("summary", summary)
+    if usage is not None:
+        _reject_secrets("usage", usage)
 
     with registry_lock(registry_path):
         registry = load_registry(registry_path)
@@ -372,9 +349,12 @@ def upsert_tool(
             "created_at": created_at,
             "updated_at": now,
         }
-        clean_usage = " ".join(usage.strip().split())
-        if clean_usage:
-            entry["usage"] = clean_usage
+        if usage is not None:
+            clean_usage = " ".join(usage.strip().split())
+            if clean_usage:
+                entry["usage"] = clean_usage
+            elif existing_index is not None and tools[existing_index].get("usage"):
+                warnings.append("Cleared usage.")
         elif existing_index is not None and tools[existing_index].get("usage"):
             entry["usage"] = tools[existing_index]["usage"]
 
@@ -451,8 +431,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--usage",
-        default="",
-        help="Optional quick invocation command or config hint (never include secrets!)",
+        default=None,
+        help="Optional quick invocation command or config hint (never include secrets!). "
+        "Pass an empty string (--usage \"\") to clear a stored usage.",
     )
     parser.add_argument(
         "--replace-tags",

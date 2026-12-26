@@ -1,0 +1,13 @@
+{
+  "name": "reuse-guard",
+  "version": "1.1.0",
+  "description": "Prevents AI coding agents from reinventing reusable tools, scripts, skills, and MCP servers across projects.",
+  "author": {
+    "name": "GersonAAM",
+    "url": "https://github.com/GersonAAM"
+  },
+  "homepage": "https://github.com/GersonAAM/My-Skill",
+  "repository": "https://github.com/GersonAAM/My-Skill",
+  "license": "MIT",
+  "skills": "./skills"
+}

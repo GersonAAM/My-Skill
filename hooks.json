@@ -1,0 +1,27 @@
+{
+  "reuse-guard-registry-context": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./skills/reuse-guard/scripts/hook_handler.py --event SessionStart",
+        "timeout": 5
+      }
+    ]
+  },
+  "reuse-guard-security-gate": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command|bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./skills/reuse-guard/scripts/hook_handler.py --event PreToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

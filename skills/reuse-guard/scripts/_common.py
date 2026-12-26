@@ -19,6 +19,12 @@ SCHEMA_VERSION = 1
 VALID_KINDS: Tuple[str, ...] = ("mcp", "skill", "script", "cli", "workflow")
 VALID_ORIGINS: Tuple[str, ...] = ("built", "installed", "forked")
 
+EXTERNAL_REF_PATTERN = re.compile(
+    r"^(?:https?://|[a-zA-Z][a-zA-Z0-9+.-]*://|(?:gh|github|npm|pypi|cargo):)",
+    re.IGNORECASE,
+)
+PORTABLE_HOME_TOKEN = "$AGENT_REGISTRY_HOME"
+
 SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 _SLUG_INVALID_RE = re.compile(r"[^a-z0-9._-]+")
 _TAG_SPLIT_RE = re.compile(r"[,;]+")
@@ -213,6 +219,55 @@ def abs_path(raw: str) -> Path:
     `Path.resolve()` returns relative paths unchanged when they do not exist.
     """
     return Path(os.path.abspath(os.path.expanduser(raw))).resolve()
+
+
+def is_external_ref(raw_path: str) -> bool:
+    return bool(EXTERNAL_REF_PATTERN.match(raw_path.strip()))
+
+
+def expand_portable_path(raw_path: str, registry_path: Optional[Path] = None) -> str:
+    """Expand `$AGENT_REGISTRY_HOME` and `~` in local paths while leaving external URIs intact."""
+    value = raw_path.strip()
+    if not value or is_external_ref(value):
+        return value
+    reg_home = (
+        registry_path.parent
+        if registry_path is not None
+        else resolve_registry_path(None).parent
+    )
+    if value == PORTABLE_HOME_TOKEN:
+        return str(abs_path(str(reg_home)))
+    for prefix in (PORTABLE_HOME_TOKEN + "/", PORTABLE_HOME_TOKEN + "\\"):
+        if value.startswith(prefix):
+            rel = value[len(prefix):]
+            return str(abs_path(str(reg_home / rel)))
+    return str(abs_path(value))
+
+
+def to_portable_path(raw_path: str, registry_path: Optional[Path] = None) -> str:
+    """Rewrite local paths under registry home or user home into portable prefixes."""
+    value = raw_path.strip()
+    if not value or is_external_ref(value):
+        return value
+    resolved = abs_path(value)
+    reg_home = (
+        abs_path(str(registry_path.parent))
+        if registry_path is not None
+        else abs_path(str(resolve_registry_path(None).parent))
+    )
+    try:
+        rel_reg = resolved.relative_to(reg_home)
+        rel_posix = rel_reg.as_posix()
+        return PORTABLE_HOME_TOKEN if rel_posix == "." else f"{PORTABLE_HOME_TOKEN}/{rel_posix}"
+    except ValueError:
+        pass
+    home_resolved = abs_path(str(Path.home()))
+    try:
+        rel_home = resolved.relative_to(home_resolved)
+        rel_posix = rel_home.as_posix()
+        return "~" if rel_posix == "." else f"~/{rel_posix}"
+    except ValueError:
+        return str(resolved)
 
 
 def resolve_registry_path(explicit_path: Optional[str] = None) -> Path:

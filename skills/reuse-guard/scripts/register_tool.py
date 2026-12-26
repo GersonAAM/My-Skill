@@ -30,12 +30,15 @@ from _common import (  # noqa: E402
     VALID_ORIGINS,
     RegistryCorruptError,
     abs_path,
+    expand_portable_path,
     find_secret_like,
+    is_external_ref,
     normalize_slug,
     normalize_tags,
     read_registry_document,
     resolve_registry_path,
     safe_slug,
+    to_portable_path,
 )
 
 try:
@@ -48,24 +51,19 @@ try:
 except ImportError:  # pragma: no cover - POSIX
     msvcrt = None  # type: ignore[assignment]
 
-EXTERNAL_REF_PATTERN = re.compile(
-    r"^(?:https?://|[a-zA-Z][a-zA-Z0-9+.-]*://|(?:gh|github|npm|pypi|cargo):)",
-    re.IGNORECASE,
-)
-
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def normalize_path_or_ref(raw_path: str) -> str:
-    """Resolve local relative/tilde paths to absolute paths; preserve explicit URIs."""
+def normalize_path_or_ref(raw_path: str, registry_path: Optional[Path] = None) -> str:
+    """Resolve local relative/tilde/portable paths to absolute paths; preserve explicit URIs."""
     value = raw_path.strip()
     if not value:
         raise ValueError("Path or external reference cannot be empty.")
-    if EXTERNAL_REF_PATTERN.match(value):
+    if is_external_ref(value):
         return value
-    return str(abs_path(value))
+    return expand_portable_path(value, registry_path)
 
 
 @contextmanager
@@ -284,13 +282,13 @@ def upsert_tool(
 
             prev_path = str(prev.get("path", ""))
             if path is not None and path.strip():
-                final_path = normalize_path_or_ref(path)
+                final_path = normalize_path_or_ref(path, registry_path)
                 if prev_path and final_path != prev_path:
                     warnings.append(f"Changed path from '{prev_path}' to '{final_path}'.")
             else:
                 if not prev_path:
                     raise ValueError("Path is required when existing entry has no path.")
-                final_path = prev_path
+                final_path = normalize_path_or_ref(prev_path, registry_path)
 
             if summary is not None and summary.strip():
                 final_summary = " ".join(summary.strip().split())[:200]
@@ -333,7 +331,7 @@ def upsert_tool(
             if kind not in VALID_KINDS:
                 raise ValueError(f"Invalid kind '{kind}'.")
             final_kind = kind
-            final_path = normalize_path_or_ref(path)
+            final_path = normalize_path_or_ref(path, registry_path)
             final_summary = " ".join(summary.strip().split())[:200]
             if not final_summary:
                 raise ValueError("Summary cannot be empty.")
@@ -361,6 +359,11 @@ def upsert_tool(
             entry["usage"] = tools[existing_index]["usage"]
 
         if existing_index is not None:
+            prev_entry = tools[existing_index]
+            if isinstance(prev_entry.get("use_count"), int) and prev_entry["use_count"] > 0:
+                entry["use_count"] = prev_entry["use_count"]
+            if isinstance(prev_entry.get("last_used_at"), str) and prev_entry["last_used_at"]:
+                entry["last_used_at"] = prev_entry["last_used_at"]
             tools[existing_index] = entry
         else:
             tools.append(entry)
@@ -376,6 +379,263 @@ def upsert_tool(
     if warnings:
         result["warnings"] = warnings
     return result
+
+
+def touch_tool(registry_path: Path, name: str) -> Dict[str, Any]:
+    """Increment reuse telemetry (`use_count` and `last_used_at`) for a registered tool."""
+    slug = normalize_slug(name)
+    with registry_lock(registry_path):
+        registry = load_registry(registry_path)
+        tools: List[Dict[str, Any]] = registry["tools"]
+        idx = next(
+            (i for i, item in enumerate(tools) if _matches_name(item.get("name"), name, slug)),
+            None,
+        )
+        if idx is None:
+            return {
+                "status": "not_found",
+                "action": "none",
+                "name": slug,
+                "registry": str(registry_path),
+            }
+        now = utc_now_iso()
+        target = dict(tools[idx])
+        try:
+            prev_count = max(0, int(target.get("use_count", 0) or 0))
+        except (TypeError, ValueError):
+            prev_count = 0
+        target["use_count"] = prev_count + 1
+        target["last_used_at"] = now
+        tools[idx] = target
+        _save_registry_atomic_unlocked(registry_path, registry)
+    return {
+        "status": "ok",
+        "action": "touched",
+        "registry": str(registry_path),
+        "tool": target,
+    }
+
+
+def doctor_registry(registry_path: Path) -> Dict[str, Any]:
+    """Audit tools.json for corruption, broken local paths, duplicate slugs, or leaked secrets."""
+    if not registry_path.exists():
+        return {
+            "status": "ok",
+            "healthy": True,
+            "exists": False,
+            "registry": str(registry_path),
+            "total": 0,
+            "missing_paths": [],
+            "issues": [],
+        }
+    try:
+        registry = load_registry(registry_path)
+    except RegistryCorruptError as exc:
+        return {
+            "status": "issues_found",
+            "healthy": False,
+            "exists": True,
+            "registry": str(registry_path),
+            "total": 0,
+            "missing_paths": [],
+            "issues": [{"type": "corrupt_registry", "detail": str(exc)}],
+        }
+
+    missing_paths: List[Dict[str, str]] = []
+    issues: List[Dict[str, str]] = []
+    seen_slugs: Dict[str, str] = {}
+
+    for idx, entry in enumerate(registry["tools"]):
+        raw_name = str(entry.get("name", "")).strip()
+        if not raw_name:
+            issues.append({"type": "missing_name", "detail": f"Entry #{idx} has empty name."})
+            continue
+        slug = safe_slug(raw_name)
+        if slug in seen_slugs:
+            issues.append(
+                {
+                    "type": "duplicate_slug",
+                    "name": raw_name,
+                    "detail": f"Collides with '{seen_slugs[slug]}' under slug '{slug}'.",
+                }
+            )
+        else:
+            seen_slugs[slug] = raw_name
+
+        kind = str(entry.get("kind", "")).strip()
+        if kind not in VALID_KINDS:
+            issues.append(
+                {"type": "invalid_kind", "name": raw_name, "detail": f"Invalid kind '{kind}'."}
+            )
+        raw_path = str(entry.get("path", "")).strip()
+        if not raw_path:
+            issues.append({"type": "missing_path_field", "name": raw_name, "detail": "Empty path."})
+        elif not is_external_ref(raw_path):
+            resolved = expand_portable_path(raw_path, registry_path)
+            if not Path(resolved).exists():
+                missing_paths.append({"name": raw_name, "path": resolved})
+
+        for field in ("path", "summary", "usage"):
+            val = str(entry.get(field, "")).strip()
+            if val and find_secret_like(val):
+                issues.append(
+                    {
+                        "type": "secret_detected",
+                        "name": raw_name,
+                        "detail": f"Field '{field}' appears to contain a credential.",
+                    }
+                )
+
+    healthy = not missing_paths and not issues
+    return {
+        "status": "ok" if healthy else "issues_found",
+        "healthy": healthy,
+        "exists": True,
+        "registry": str(registry_path),
+        "total": len(registry["tools"]),
+        "missing_paths": missing_paths,
+        "issues": issues,
+    }
+
+
+def prune_registry(registry_path: Path, dry_run: bool = False) -> Dict[str, Any]:
+    """Remove registered tools whose local filesystem path no longer exists."""
+    removed_entries: List[Dict[str, str]] = []
+    with registry_lock(registry_path):
+        registry = load_registry(registry_path)
+        kept: List[Dict[str, Any]] = []
+        for entry in registry["tools"]:
+            raw_path = str(entry.get("path", "")).strip()
+            if raw_path and not is_external_ref(raw_path):
+                resolved = expand_portable_path(raw_path, registry_path)
+                if not Path(resolved).exists():
+                    removed_entries.append(
+                        {"name": str(entry.get("name", "")), "path": resolved}
+                    )
+                    continue
+            kept.append(entry)
+        if removed_entries and not dry_run:
+            registry["tools"] = kept
+            _save_registry_atomic_unlocked(registry_path, registry)
+    return {
+        "status": "ok",
+        "action": "dry_run" if dry_run else "pruned",
+        "dry_run": dry_run,
+        "registry": str(registry_path),
+        "removed_count": len(removed_entries),
+        "removed": removed_entries,
+    }
+
+
+def export_portable_registry(registry_path: Path) -> Dict[str, Any]:
+    """Export tools.json with portable `$AGENT_REGISTRY_HOME` and `~` path prefixes."""
+    registry = load_registry(registry_path)
+    portable_tools: List[Dict[str, Any]] = []
+    for entry in registry["tools"]:
+        copied = dict(entry)
+        raw_path = str(copied.get("path", "")).strip()
+        if raw_path:
+            copied["path"] = to_portable_path(raw_path, registry_path)
+        portable_tools.append(copied)
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "updated_at": registry["updated_at"],
+        "tools": portable_tools,
+    }
+
+
+def import_portable_registry(registry_path: Path, import_file: Path) -> Dict[str, Any]:
+    """Merge entries from a portable exported JSON registry file into tools.json."""
+    incoming = read_registry_document(import_file)
+    if incoming is None:
+        raise ValueError(f"Import file '{import_file}' does not exist.")
+    imported_names: List[str] = []
+    for entry in incoming["tools"]:
+        raw_name = str(entry.get("name", "")).strip()
+        raw_kind = str(entry.get("kind", "")).strip()
+        raw_path = str(entry.get("path", "")).strip()
+        raw_summary = str(entry.get("summary", "")).strip()
+        if not (raw_name and raw_kind and raw_path and raw_summary):
+            continue
+        raw_tags = entry.get("tags", [])
+        tags_csv = ",".join(t for t in raw_tags if isinstance(t, str)) if isinstance(raw_tags, list) else ""
+        origin_val = str(entry.get("origin", "installed")).strip()
+        if origin_val not in VALID_ORIGINS:
+            origin_val = "installed"
+        usage_val = entry.get("usage") if isinstance(entry.get("usage"), str) else None
+        res = upsert_tool(
+            registry_path,
+            name=raw_name,
+            kind=raw_kind,
+            path=raw_path,
+            summary=raw_summary,
+            tags=tags_csv,
+            origin=origin_val,
+            usage=usage_val,
+            merge_tags=True,
+        )
+        imported_names.append(res["tool"]["name"])
+    return {
+        "status": "ok",
+        "action": "imported_file",
+        "registry": str(registry_path),
+        "imported_count": len(imported_names),
+        "imported": imported_names,
+    }
+
+
+def import_discovered_tools(
+    registry_path: Path,
+    project_dir: Optional[str] = None,
+    kind_filter: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Bootstrap tools.json from local unregistered tools, user skills, and user MCP configs."""
+    import scan_local as _scan_local
+
+    proj = abs_path(project_dir or os.getcwd())
+    raw_entries = _scan_local.load_registered_tools(registry_path)
+    raw_entries.extend(_scan_local.scan_default_targets(proj, Path.home()))
+    raw_entries.extend(_scan_local.collect_custom_paths([], project_dir=proj))
+    catalog = _scan_local.deduplicate_tools(raw_entries, include_self=False)
+
+    existing_doc = load_registry(registry_path)
+    existing_slugs = {safe_slug(str(t.get("name", ""))) for t in existing_doc["tools"]}
+    imported: List[str] = []
+
+    for item in catalog:
+        src = str(item.get("source", ""))
+        if src in ("registry", "builtin-skill"):
+            continue
+        kind = str(item.get("kind", "script")).strip()
+        if kind not in VALID_KINDS or (kind_filter and kind != kind_filter):
+            continue
+        try:
+            slug = normalize_slug(str(item.get("name", "")))
+        except ValueError:
+            continue
+        if slug in existing_slugs:
+            continue
+        tags_csv = ",".join(item.get("tags", []))
+        origin = "built" if src == "registry-dir" else "installed"
+        upsert_tool(
+            registry_path,
+            name=slug,
+            kind=kind,
+            path=str(item.get("path", "")),
+            summary=str(item.get("summary", "")) or f"Discovered {kind} ({slug})",
+            tags=tags_csv,
+            origin=origin,
+        )
+        existing_slugs.add(slug)
+        imported.append(slug)
+
+    return {
+        "status": "ok",
+        "action": "imported_discovered",
+        "registry": str(registry_path),
+        "imported_count": len(imported),
+        "imported": sorted(imported),
+    }
 
 
 def remove_tool(registry_path: Path, name: str) -> Dict[str, Any]:
@@ -454,6 +714,47 @@ def build_parser() -> argparse.ArgumentParser:
         help="Remove a registered tool by name (case-insensitive)",
     )
     parser.add_argument(
+        "--touch",
+        metavar="NAME",
+        help="Record a reuse hit (`use_count` + `last_used_at`) for a registered tool",
+    )
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Audit tools.json for corruption, broken local paths, duplicate slugs, or secrets",
+    )
+    parser.add_argument(
+        "--prune",
+        action="store_true",
+        help="Remove entries whose local filesystem path no longer exists",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview --prune without modifying tools.json",
+    )
+    parser.add_argument(
+        "--export",
+        action="store_true",
+        dest="export_portable",
+        help="Export tools.json with portable $AGENT_REGISTRY_HOME and ~ paths",
+    )
+    parser.add_argument(
+        "--import-file",
+        metavar="FILE",
+        help="Merge entries from a portable exported JSON file into tools.json",
+    )
+    parser.add_argument(
+        "--import-discovered",
+        action="store_true",
+        help="Bootstrap tools.json by importing discovered local MCPs, user skills, and tools/* dirs",
+    )
+    parser.add_argument(
+        "--project-dir",
+        default=None,
+        help="Workspace directory for --import-discovered (defaults to CWD)",
+    )
+    parser.add_argument(
         "--registry",
         help="Override path to tools.json (defaults to ~/.agent-registry/tools.json)",
     )
@@ -466,6 +767,38 @@ def main(argv: Optional[List[str]] = None) -> int:
     registry_path = resolve_registry_path(args.registry)
 
     try:
+        if args.doctor:
+            report = doctor_registry(registry_path)
+            print(json.dumps(report, ensure_ascii=False))
+            return 0 if report["healthy"] else 1
+
+        if args.prune:
+            result = prune_registry(registry_path, dry_run=args.dry_run)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+
+        if args.export_portable:
+            exported = export_portable_registry(registry_path)
+            print(json.dumps(exported, indent=2, ensure_ascii=False))
+            return 0
+
+        if args.import_file:
+            result = import_portable_registry(registry_path, abs_path(args.import_file))
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+
+        if args.import_discovered:
+            result = import_discovered_tools(
+                registry_path, project_dir=args.project_dir, kind_filter=args.kind
+            )
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+
+        if args.touch:
+            result = touch_tool(registry_path, args.touch)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result["status"] == "ok" else 1
+
         if args.list_tools:
             data = load_registry(registry_path)
             out = {

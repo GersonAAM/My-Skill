@@ -36,12 +36,15 @@ from _common import (  # noqa: E402
     CONCEPT_CLUSTERS,
     SECRET_PREFIX_RE,
     VALID_KINDS,
+    VALID_ORIGINS,
     RegistryCorruptError,
     abs_path,
     apply_phrase_replacements,
     dedupe_key,
+    expand_portable_path,
     find_secret_like,
     fold_accents,
+    is_external_ref,
     read_registry_document,
     resolve_registry_path,
     validate_registry_data,
@@ -517,31 +520,51 @@ def load_registered_tools(
             if not name:
                 continue
             raw_path = str(entry.get("path", "")).strip()
+            path_exists = True
             if raw_path and find_secret_like(raw_path):
                 if re.match(r"^(?:https?|wss?|sse)://", raw_path, re.IGNORECASE):
                     raw_path = sanitize_mcp_url(raw_path)
                 else:
                     raw_path = "[redacted-secret-path]"
+            elif raw_path and not is_external_ref(raw_path):
+                raw_path = expand_portable_path(raw_path, registry_file)
+                path_exists = Path(raw_path).exists()
             raw_summary = str(entry.get("summary", "")).strip()
             if raw_summary and find_secret_like(raw_summary):
                 raw_summary = "[redacted-secret-summary]"
+            raw_usage = str(entry.get("usage", "")).strip()
+            if raw_usage and find_secret_like(raw_usage):
+                raw_usage = ""
+            raw_origin = str(entry.get("origin", "")).strip()
+            try:
+                use_count = max(0, int(entry.get("use_count", 0) or 0))
+            except (TypeError, ValueError):
+                use_count = 0
+            last_used_at = str(entry.get("last_used_at", "")).strip()
             raw_tags = entry.get("tags", [])
-            items.append(
-                {
-                    "name": name,
-                    "kind": str(entry.get("kind", "script")).strip(),
-                    "path": raw_path,
-                    "summary": raw_summary,
-                    "tags": sorted(
-                        {
-                            t.strip()
-                            for t in (raw_tags if isinstance(raw_tags, list) else [])
-                            if isinstance(t, str) and t.strip()
-                        }
-                    ),
-                    "source": "registry",
-                }
-            )
+            reg_item: Dict[str, Any] = {
+                "name": name,
+                "kind": str(entry.get("kind", "script")).strip(),
+                "path": raw_path,
+                "summary": raw_summary,
+                "tags": sorted(
+                    {
+                        t.strip()
+                        for t in (raw_tags if isinstance(raw_tags, list) else [])
+                        if isinstance(t, str) and t.strip()
+                    }
+                ),
+                "source": "registry",
+                "exists": path_exists,
+                "use_count": use_count,
+            }
+            if raw_usage:
+                reg_item["usage"] = raw_usage
+            if raw_origin in VALID_ORIGINS:
+                reg_item["origin"] = raw_origin
+            if last_used_at:
+                reg_item["last_used_at"] = last_used_at
+            items.append(reg_item)
 
     tools_dir = registry_file.parent / "tools"
     if tools_dir.is_dir():
@@ -1763,11 +1786,14 @@ def format_table(
         summary = item.get("summary", "")
         if len(summary) > 48:
             summary = summary[:45] + "..."
+        missing_tag = " [MISSING PATH]" if item.get("exists") is False else ""
         lines.append(
             f"{item['score']:<6.2f} {item['kind']:<7} {item['name'][:25]:<26} "
-            f"{item['source'][:14]:<15} {summary}"
+            f"{item['source'][:14]:<15} {summary}{missing_tag}"
         )
         lines.append(f"       path: {item['path']}")
+        if item.get("usage"):
+            lines.append(f"       usage: {item['usage']}")
     return "\n".join(lines)
 
 
@@ -1922,6 +1948,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     query_lower = args.query.strip().lower()
     include_self = args.include_self or ("reuse-guard" in query_lower)
     catalog = deduplicate_tools(raw_entries, include_self=include_self)
+    for item in catalog:
+        if item.get("source") == "registry" and item.get("exists") is False:
+            warnings.append(
+                f"Registered tool '{item['name']}' points to missing path '{item['path']}' "
+                "(run register_tool.py --doctor or --prune)."
+            )
 
     if args.kind:
         catalog = [item for item in catalog if item.get("kind") == args.kind]
@@ -1944,12 +1976,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         }
         if item.get("tags"):
             compact_entry["tags"] = item["tags"][:8]
+        if item.get("usage"):
+            compact_entry["usage"] = str(item["usage"])[:160]
+        if item.get("origin"):
+            compact_entry["origin"] = item["origin"]
+        if item.get("use_count"):
+            compact_entry["use_count"] = item["use_count"]
+        if item.get("exists") is False:
+            compact_entry["exists"] = False
         scored.append(compact_entry)
 
     scored.sort(
         key=lambda x: (
             -x["score"],
+            1 if x.get("exists") is False else 0,
             0 if x["source"] in ("registry", "project-mcp", "project-skill") else 1,
+            -int(x.get("use_count", 0) or 0),
             x["name"].lower(),
         )
     )

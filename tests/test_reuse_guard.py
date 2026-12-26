@@ -1266,5 +1266,94 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         self.assertEqual(captured["q"], "browser automatizado")
         self.assertEqual(json.loads(buf.getvalue())["effective_query"], "browser automatizado")
 
+    # [P10] Registry usage/origin passthrough, missing-path warning, touch, doctor, prune, export/import
+    def test_registry_usage_passthrough_doctor_prune_touch_and_portable_sync(self) -> None:
+        live_dir = self.registry_file.parent / "tools" / "yt-transcript"
+        live_dir.mkdir(parents=True)
+        stale_dir = self.registry_file.parent / "tools" / "gone-tool"
+
+        register_tool.upsert_tool(
+            self.registry_file,
+            name="yt-transcript",
+            kind="mcp",
+            path=str(live_dir),
+            summary="Extracts YouTube transcripts",
+            tags="youtube,transcript",
+            origin="built",
+            usage="uvx --from ~/.agent-registry/tools/yt-transcript yt-mcp",
+        )
+        register_tool.upsert_tool(
+            self.registry_file,
+            name="yt-alt",
+            kind="mcp",
+            path=str(live_dir),
+            summary="Extracts YouTube transcripts",
+            tags="youtube,transcript",
+            origin="installed",
+        )
+        register_tool.upsert_tool(
+            self.registry_file,
+            name="gone-tool",
+            kind="cli",
+            path=str(stale_dir),
+            summary="Extracts YouTube transcripts from missing path",
+            tags="youtube,transcript",
+        )
+
+        # Touch yt-transcript twice -> tie-breaks ahead of yt-alt and preserves on partial update
+        t1 = register_tool.touch_tool(self.registry_file, "yt-transcript")
+        t2 = register_tool.touch_tool(self.registry_file, "yt-transcript")
+        self.assertEqual(t1["tool"]["use_count"], 1)
+        self.assertEqual(t2["tool"]["use_count"], 2)
+        register_tool.upsert_tool(self.registry_file, name="yt-transcript", tags="captions")
+
+        scan_res = self._scan(
+            "--query", "youtube transcript",
+            "--registry", str(self.registry_file),
+            "--no-default-paths",
+        )
+        self.assertIn("warnings", scan_res)
+        self.assertTrue(any("gone-tool" in w for w in scan_res["warnings"]))
+        matches = scan_res["matches"]
+        self.assertEqual(matches[0]["name"], "yt-transcript")
+        self.assertEqual(matches[0]["usage"], "uvx --from ~/.agent-registry/tools/yt-transcript yt-mcp")
+        self.assertEqual(matches[0]["origin"], "built")
+        self.assertEqual(matches[0]["use_count"], 2)
+        by_name = {m["name"]: m for m in matches}
+        self.assertIs(by_name["gone-tool"]["exists"], False)
+        # Existing tools sort ahead of missing-path tools on equal lexical score
+        self.assertEqual([m["name"] for m in matches], ["yt-transcript", "yt-alt", "gone-tool"])
+
+        # Doctor flags gone-tool
+        doc = register_tool.doctor_registry(self.registry_file)
+        self.assertFalse(doc["healthy"])
+        self.assertEqual([m["name"] for m in doc["missing_paths"]], ["gone-tool"])
+
+        # Prune dry-run preserves gone-tool; real prune removes it and doctor becomes healthy
+        dry = register_tool.prune_registry(self.registry_file, dry_run=True)
+        self.assertEqual(dry["removed_count"], 1)
+        self.assertFalse(register_tool.doctor_registry(self.registry_file)["healthy"])
+        pruned = register_tool.prune_registry(self.registry_file, dry_run=False)
+        self.assertEqual(pruned["removed_count"], 1)
+        self.assertTrue(register_tool.doctor_registry(self.registry_file)["healthy"])
+
+        # Portable export rewrites registry-home path to $AGENT_REGISTRY_HOME/... and imports into new home
+        exported = register_tool.export_portable_registry(self.registry_file)
+        yt_exported = next(t for t in exported["tools"] if t["name"] == "yt-transcript")
+        self.assertEqual(yt_exported["path"], "$AGENT_REGISTRY_HOME/tools/yt-transcript")
+
+        export_file = self.base / "portable.json"
+        export_file.write_text(json.dumps(exported), encoding="utf-8")
+        second_reg = self.base / "second-machine" / ".agent-registry" / "tools.json"
+        imp = register_tool.import_portable_registry(second_reg, export_file)
+        self.assertEqual(imp["imported_count"], 2)
+        second_loaded = register_tool.load_registry(second_reg)
+        yt_second = next(t for t in second_loaded["tools"] if t["name"] == "yt-transcript")
+        self.assertEqual(
+            Path(yt_second["path"]),
+            (second_reg.parent / "tools" / "yt-transcript").resolve(),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

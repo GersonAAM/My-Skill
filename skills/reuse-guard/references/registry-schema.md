@@ -19,7 +19,7 @@
 ```json
 {
   "schema_version": 1,
-  "updated_at": "2026-12-18T17:30:00Z",
+  "updated_at": "2026-12-26T17:30:00Z",
   "tools": [
     {
       "name": "yt-transcript",
@@ -35,8 +35,10 @@
       ],
       "origin": "built",
       "usage": "uvx --from ~/.agent-registry/tools/yt-transcript yt-transcript-mcp",
+      "use_count": 4,
+      "last_used_at": "2026-12-26T17:30:00Z",
       "created_at": "2026-12-18T16:00:00Z",
-      "updated_at": "2026-12-18T17:30:00Z"
+      "updated_at": "2026-12-26T17:00:00Z"
     }
   ]
 }
@@ -56,21 +58,33 @@
 
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `name` | `string` | Yes | Normalized lowercase slug (`^[a-z0-9][a-z0-9._-]*$`), matched case-insensitively on update/remove. |
+| `name` | `string` | Yes | Normalized lowercase slug (`^[a-z0-9][a-z0-9._-]*$`), matched case-insensitively on update/remove/touch. |
 | `kind` | `string` | On create | One of: `mcp`, `skill`, `script`, `cli`, `workflow`. Optional on partial update (preserved). |
-| `path` | `string` | On create | Local path (automatically resolved to absolute) or explicit URI (`https://...`, `gh:owner/repo`, `npm:pkg`). |
+| `path` | `string` | On create | Local path (resolved to absolute; portable `$AGENT_REGISTRY_HOME/...` supported) or clean URI (`https://...`, `gh:owner/repo`, `npm:pkg`). |
 | `summary` | `string` | On create | Concise single-line description (max 200 chars) of **what problem it solves**. Optional on partial update. |
 | `tags` | `array<string>` | Yes | Deduplicated, sorted, accent-folded lowercase keywords (merged on update unless `--replace-tags` is set). |
-| `origin` | `string` | No | `"built"` (default on create), `"installed"`, or `"forked"`. Preserved automatically on partial updates. |
-| `usage` | `string` | No | Optional short invocation command or config hint (must never contain secrets). Pass `--usage ""` to clear it. |
+| `origin` | `string` | No | `"built"` (default on create), `"installed"`, or `"forked"`. Returned by `scan_local.py` and preserved on updates. |
+| `usage` | `string` | No | Optional invocation command or config hint (returned directly by `scan_local.py`; must never contain secrets). Pass `--usage ""` to clear it. |
+| `use_count` | `integer` | No | Optional reuse counter incremented via `register_tool.py --touch <name>` and used to tie-break equal lexical scores. |
+| `last_used_at` | `string` | No | Optional ISO-8601 UTC timestamp updated by `--touch <name>`. |
 | `created_at` | `string` | Yes | ISO-8601 UTC timestamp when first registered. |
 | `updated_at` | `string` | Yes | ISO-8601 UTC timestamp when last updated. |
 
 ---
 
+## Lifecycle & Maintenance Operations (`register_tool.py`)
+
+- **Telemetry (`--touch <name>`):** Increments `use_count` and stamps `last_used_at` so frequently reused tools sort ahead of ties in `scan_local.py`.
+- **Health Audit (`--doctor`):** Checks `tools.json` for schema corruption, broken local filesystem paths, duplicate slugs, or accidental secrets (exits `0` if healthy, `1` if issues exist).
+- **Cleanup (`--prune [--dry-run]`):** Removes registered entries whose local filesystem path no longer exists on disk.
+- **Portable Sync (`--export` / `--import-file <file>`):** Exports paths under `AGENT_REGISTRY_HOME` as `$AGENT_REGISTRY_HOME/...` and user home paths as `~/...` for cross-machine dotfiles sharing, re-expanding them on import.
+- **Bootstrap (`--import-discovered`):** Populates `tools.json` from existing local MCP configs, user skills, and `~/.agent-registry/tools/*` folders.
+
+---
+
 ## Integrity, Concurrency & Security Guarantees
 
-1. **Cross-Process Lock + Atomic Replace:** `register_tool.py` acquires an exclusive lock on `.tools.json.lock` across the entire **read → modify → write** cycle, then writes to a sibling temporary file with `os.fsync()` + `os.replace()`. Concurrent agents never overwrite each other's registrations.
-2. **Safe Partial Upserts:** Updating an existing tool (e.g., adding tags via `--name yt-transcript --tags "chapters"`) preserves `origin`, `kind`, `path`, `summary`, and `usage` unless explicitly changed (an explicit `--usage ""` clears `usage`), and emits `"warnings"` if `kind` or `path` is mutated.
-3. **Fail-Loud Corruption Detection:** If `tools.json` exists on disk but contains invalid JSON or a broken schema (including any `tools` element that is not a JSON object), `scan_local.py` exits with code `2` and emits `registry_error`, and `register_tool.py` refuses to write instead of silently dropping the invalid entries.
-4. **Zero Secret Exposure:** Never store API keys, tokens, or credentials in `tools.json`; `register_tool.py` rejects `summary`/`usage` values containing credential-like tokens (`sk-…`, `ghp_…`, `xoxb-…`, `Bearer <token>`, …). During read-only auto-discovery of external MCP configs, `scan_local.py` never reads `env` or `headers`, strips `userinfo`/`path`/`query`/`fragment` from URLs (keeping only `scheme://host[:port]`), and uses a strict package/script allowlist for command arguments so positional tokens cannot leak.
+1. **Cross-Process Lock + Atomic Replace:** `register_tool.py` acquires an exclusive lock on `.tools.json.lock` across the entire **read → modify → write** cycle, then writes to a sibling temporary file with `os.fsync()` + `os.replace()` (with Windows NTFS transient lock retries).
+2. **Safe Partial Upserts:** Updating an existing tool preserves `origin`, `kind`, `path`, `summary`, `usage`, `use_count`, and `last_used_at` unless explicitly changed, and emits `"warnings"` if `kind` or `path` is mutated.
+3. **Fail-Loud Corruption & Missing-Path Detection:** If `tools.json` is unreadable or broken (UTF-8 BOM tolerated), `scan_local.py` exits with code `2` and `register_tool.py` refuses to overwrite it. Missing local paths are flagged with `"exists": false` and `"warnings"` during scans.
+4. **Zero Secret Exposure:** `register_tool.py` rejects `path`, `summary`, and `usage` values containing credential tokens (`sk-…`, `ghp_…`, `glpat-…`, `npm_…`, `pypi-…`, `hf_…`, `AIza…`, `xoxb-…`, `Bearer …`), Slack/Discord webhook URLs, credentialed URIs (`scheme://user:pass@host` or `?api_key=…`), and `--api-key=…` assignments (while permitting `$ENV_VAR` placeholders). `scan_local.py` also applies defense-in-depth redaction on read.

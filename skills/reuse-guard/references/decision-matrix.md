@@ -62,6 +62,12 @@ Select **BUILD** **ONLY** when neither `REUSE` nor `FORK / ADAPT` is viable—sp
 
 NEVER execute `npx skills add`, `npx -y <pkg>`, `pip install`, `npm install`, `git clone` + run, or wire an external MCP server into config without **explicit user confirmation**.
 
+Run the static read-only candidate auditor first to check SPDX license classification, `pushedAt` activity, direct dependency count, and install-hook red flags without executing third-party code:
+
+```bash
+python3 "<SKILL_DIR>/scripts/inspect_candidate.py" --target "<owner/repo>" --format markdown
+```
+
 Before asking for approval, present this concise summary:
 
 ```markdown

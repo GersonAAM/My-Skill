@@ -31,36 +31,41 @@ Run the local scanner [scripts/scan_local.py](./scripts/scan_local.py):
 python3 "<SKILL_DIR>/scripts/scan_local.py" --query "<capability or keywords>"
 ```
 
-What it checks (read-only, allowlist-sanitized so secrets in `env`, `args`, or URLs never leak):
-1. Persistent global registry (`~/.agent-registry/tools.json` and `~/.agent-registry/tools/*`).
-   - *Note:* If `tools.json` is corrupt, `scan_local.py` exits with code `2` and reports `registry_error` instead of silently returning zero matches—alert the user rather than assuming nothing is registered.
-2. OS-native workspace and user MCP configs (`.mcp.json`, `~/.claude.json` scoped to the current project, Claude Code plugins, Claude Desktop, Cursor, VS Code, Windsurf, Zed, Codex `config.toml`, and Antigravity/Gemini MCP dirs), checked from the working directory up to the git root.
-3. Installed `SKILL.md` directories across project, user, and plugin trees, plus `AGENT_REGISTRY_PATHS`.
+What it checks (read-only, allowlist-sanitized so secrets in `env`, `args`, wrappers, or URLs never leak):
+1. Persistent global registry (`~/.agent-registry/tools.json` and `~/.agent-registry/tools/*`), returning stored `usage` hints and flagging stale entries (`"exists": false`).
+   - *Note:* If `tools.json` is corrupt, `scan_local.py` exits with code `2` and reports `registry_error`—alert the user rather than assuming nothing is registered.
+2. Enabled workspace and user MCP configs across Claude Code/Desktop, Cursor, VS Code/Insiders, Antigravity, Gemini CLI, Codex `config.toml`, Windsurf, Zed, OpenCode, GitHub Copilot, and Cline/Roo (ignoring disabled entries and stale plugin schema caches).
+3. Installed `SKILL.md` directories and `.agents/skills.json` / `plugins.json` manifests across workspace, user, and plugin trees, plus `AGENT_REGISTRY_PATHS`.
 
 **How to interpret Phase 1 results (Lexical Score vs. Functional Fit):**
-- The `score` field (`0.00 - 1.00`, default threshold `0.35`) is a **lexical retrieval ranking** to shortlist candidates—it is **not** functional coverage.
-- For promising candidates returned by `scan_local.py`, inspect their `summary`, `SKILL.md`, or `--help` against your concrete required inputs/outputs:
-  - If an existing local tool satisfies **>= 80% of the required capabilities** (e.g., 4 of 5 needed operations), **reuse or extend it** and stop here.
+- `score` (`0.00 - 1.00`, default threshold `0.35`) is a **lexical retrieval ranking**, not functional coverage.
+- Inspect shortlisted candidates (`usage`, `summary`, `SKILL.md`, or `--help`) against your required inputs/outputs:
+  - If an existing local tool satisfies **>= 80% of the required capabilities**, **reuse or extend it**, record reuse via `python3 "<SKILL_DIR>/scripts/register_tool.py" --touch "<tool-name>"` (if registered), and stop here.
 
 ---
 
 ## Phase 2: External Discovery (Reuse Before Build)
 
-Only when Phase 1 (and active runtime connectors) provide no viable local match, query external ecosystems via [scripts/search_external.py](./scripts/search_external.py):
+Only when Phase 1 (and active runtime connectors) yield no viable local match, query external ecosystems via [scripts/search_external.py](./scripts/search_external.py):
 
 ```bash
 python3 "<SKILL_DIR>/scripts/search_external.py" --query "<concept keywords>" --limit 6
 ```
 
-Under the hood (zero auto-installs):
-1. **Agent Skills:** Runs locally installed `skills find` (`npx --no-install skills find`), never downloading unpinned npm packages automatically.
-2. **GitHub:** Runs `gh search repos` sorted by relevance (`best-match`), reporting `pushedAt` (actual code commit date), SPDX license, and stars while excluding archived repos.
+Under the hood (zero auto-installs, concurrent lookups):
+1. **Agent Skills:** Runs locally installed/cached `skills find` (`--no-install`), never downloading unpinned npm packages automatically.
+2. **GitHub:** Runs `gh search repos` (falling back automatically to Python `urllib.request` against GitHub's public REST API when `gh` is missing or unauthenticated), reporting `pushedAt`, SPDX license, and stars while excluding archived repos.
+3. **Official MCP Registry:** Queries `registry.modelcontextprotocol.io` read-only via `urllib.request`.
 
-Score candidates with [references/decision-matrix.md](./references/decision-matrix.md) (functional fit, license, maintenance, footprint, security) and state a **`REUSE`**, **`FORK / ADAPT`**, or **`BUILD`** verdict following its ordered rules.
+Audit shortlisted external candidates before recommending `REUSE` or `FORK` using [scripts/inspect_candidate.py](./scripts/inspect_candidate.py) and [references/decision-matrix.md](./references/decision-matrix.md):
+
+```bash
+python3 "<SKILL_DIR>/scripts/inspect_candidate.py" --target "<owner/repo>" --format markdown
+```
 
 ### Security Gate (Mandatory)
 
-**NEVER** auto-install third-party skills (`npx skills add`), MCP servers, npm/pip packages, or cloned repositories without **explicit user approval**. Present the proposal template from the decision matrix (§3) and wait for confirmation before installing or enabling external code.
+**NEVER** auto-install third-party skills (`npx skills add`), MCP servers, npm/pip packages, or cloned repositories without **explicit user approval**. Present the proposal template from `inspect_candidate.py` / [references/decision-matrix.md](./references/decision-matrix.md) (§3) and wait for confirmation.
 
 ---
 
@@ -80,10 +85,11 @@ After creating, forking, or installing an approved reusable tool, register it wi
 python3 "<SKILL_DIR>/scripts/register_tool.py" \
   --name "<tool-name>" \
   --kind "<mcp|skill|script|cli|workflow>" \
-  --path "<local-path-or-prefixed-uri>" \
+  --path "<local-path-or-clean-uri>" \
   --tags "tag1,tag2,synonym1" \
-  --summary "<one-line description of the problem it solves>"
+  --summary "<one-line description of the problem it solves>" \
+  --usage "<optional invocation hint without secrets>"
 ```
 
-- `--path` resolves local relative or `~` paths to absolute filesystem paths; for remote references without a local clone, use an explicit URI such as `https://github.com/owner/repo` or `gh:owner/repo`.
-- Include English/Spanish or domain synonyms in `--tags` to maximize recall in future sessions.
+- `--path`, `--summary`, and `--usage` reject credential-like tokens, webhooks, and URIs with embedded passwords/API keys; reference environment variable names (`$API_KEY`) instead.
+- Use `--doctor` to audit broken paths or `--prune` to clean deleted local tools.

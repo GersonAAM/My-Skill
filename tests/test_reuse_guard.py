@@ -846,7 +846,9 @@ class ReuseGuardTestSuite(unittest.TestCase):
             "references/decision-matrix.md",
             "scripts/scan_local.py",
             "scripts/search_external.py",
+            "scripts/inspect_candidate.py",
             "scripts/register_tool.py",
+            "scripts/hook_handler.py",
         ):
             self.assertTrue((skill_dir / rel_path).is_file(), f"Missing {rel_path}")
 

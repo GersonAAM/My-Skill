@@ -902,6 +902,17 @@ def _build_mcp_entry(
             cmd_hint, extra_tokens = sanitize_mcp_command(
                 srv_cfg["command"], srv_cfg.get("args", [])
             )
+        elif isinstance(srv_cfg.get("command"), list) and srv_cfg["command"]:
+            # OpenCode `mcp.<name>.command = ["npx", "-y", "pkg", ...]`
+            cmd_items = [x for x in srv_cfg["command"] if isinstance(x, str) and x.strip()]
+            if cmd_items:
+                extra_args = srv_cfg.get("args", [])
+                tail_args = cmd_items[1:] + (
+                    [a for a in extra_args if isinstance(a, str)]
+                    if isinstance(extra_args, list)
+                    else []
+                )
+                cmd_hint, extra_tokens = sanitize_mcp_command(cmd_items[0], tail_args)
         elif isinstance(srv_cfg.get("command"), dict):
             # Zed `context_servers.<name>.command = {"path": ..., "args": [...]}`
             zed_cmd = srv_cfg["command"]
@@ -1039,14 +1050,18 @@ def extract_mcp_entries_from_data(
                     )
                 )
 
-    # 2. Top-level global/file MCP server maps (Zed uses `context_servers`)
-    for key in ("mcpServers", "servers", "context_servers"):
+    # 2. Top-level global/file MCP server maps (Zed uses `context_servers`, OpenCode uses `mcp`)
+    _MCP_ENTRY_KEYS = ("command", "url", "httpUrl", "serverUrl", "type", "disabled", "enabled")
+    for key in ("mcpServers", "servers", "context_servers", "mcp"):
         candidate = data.get(key)
         if not isinstance(candidate, dict):
             continue
         for srv_name, srv_cfg in candidate.items():
             if not isinstance(srv_name, str) or not srv_name.strip():
                 continue
+            if key == "mcp":
+                if not isinstance(srv_cfg, dict) or not any(k in srv_cfg for k in _MCP_ENTRY_KEYS):
+                    continue
             clean_srv = srv_name.strip()
             if clean_srv in seen_local:
                 continue
@@ -1633,23 +1648,199 @@ def platform_app_config_paths(
     return base / "Claude" / "claude_desktop_config.json", base / "Code" / "User" / "mcp.json"
 
 
+VALID_CLIENTS: Tuple[str, ...] = (
+    "auto",
+    "all",
+    "antigravity",
+    "claude",
+    "cline",
+    "codex",
+    "copilot",
+    "cursor",
+    "gemini",
+    "opencode",
+    "vscode",
+    "windsurf",
+    "zed",
+)
+
+
+def detect_active_client(environ: Optional[Mapping[str, str]] = None) -> str:
+    """Best-effort detection of the host coding agent from runtime environment variables."""
+    env = os.environ if environ is None else environ
+    if env.get("CLAUDECODE") or env.get("CLAUDE_CODE_ENTRYPOINT") or env.get("CLAUDE_CONFIG_DIR"):
+        return "claude"
+    if env.get("CURSOR_TRACE_ID") or env.get("CURSOR_SESSION_ID"):
+        return "cursor"
+    if env.get("OPENCODE") or env.get("OPENCODE_CONFIG"):
+        return "opencode"
+    if env.get("CODEX_SANDBOX") or env.get("CODEX_HOME"):
+        return "codex"
+    if env.get("WINDSURF_SESSION") or env.get("CODEIUM_API_KEY"):
+        return "windsurf"
+    if env.get("COPILOT_AGENT") or env.get("GITHUB_COPILOT_TOKEN"):
+        return "copilot"
+    if env.get("ANTIGRAVITY_CLI") or "antigravity" in env.get("PATH", "").lower():
+        return "antigravity"
+    if env.get("GEMINI_CLI"):
+        return "gemini"
+    if env.get("ZED_TERM"):
+        return "zed"
+    if env.get("TERM_PROGRAM", "").lower() == "vscode":
+        return "vscode"
+    return "unknown"
+
+
 def platform_extra_mcp_configs(
     home_dir: Path,
     sys_platform: str = sys.platform,
     environ: Optional[Mapping[str, str]] = None,
 ) -> List[Path]:
-    """VS Code Insiders user mcp.json and Zed settings.json (`context_servers`)."""
+    """VS Code Insiders, Zed, OpenCode, and Cline/Roo globalStorage MCP configs."""
     env = os.environ if environ is None else environ
     base = _platform_config_base(home_dir, sys_platform, env)
-    paths = [base / "Code - Insiders" / "User" / "mcp.json"]
+    paths = [
+        base / "Code - Insiders" / "User" / "mcp.json",
+        base / "Code" / "User" / "globalStorage" / "saoudrizwan.claude-dev" / "settings" / "cline_mcp_settings.json",
+        base / "Code" / "User" / "globalStorage" / "rooveterinaryinc.roo-cline" / "settings" / "mcp_settings.json",
+    ]
     if sys_platform.startswith("win"):
         paths.append(base / "Zed" / "settings.json")
+        paths.append(base / "opencode" / "opencode.json")
+        paths.append(base / "opencode" / "opencode.jsonc")
+        paths.append(home_dir / ".config" / "opencode" / "opencode.json")
+        paths.append(home_dir / ".config" / "opencode" / "opencode.jsonc")
     else:
-        # Zed uses ~/.config/zed on both Linux (XDG) and macOS
+        # Zed and OpenCode use ~/.config/<app> on both Linux (XDG) and macOS
         xdg_raw = env.get("XDG_CONFIG_HOME", "").strip()
-        zed_base = Path(xdg_raw) if (xdg_raw and sys_platform != "darwin") else home_dir / ".config"
-        paths.append(zed_base / "zed" / "settings.json")
+        xdg_base = Path(xdg_raw) if (xdg_raw and sys_platform != "darwin") else home_dir / ".config"
+        paths.append(xdg_base / "zed" / "settings.json")
+        paths.append(xdg_base / "opencode" / "opencode.json")
+        paths.append(xdg_base / "opencode" / "opencode.jsonc")
     return paths
+
+
+def _resolve_manifest_target_path(
+    raw_entry_path: str,
+    manifest_file: Path,
+    repo_root: Path,
+    home_dir: Path,
+) -> Path:
+    val = raw_entry_path.strip()
+    if val == "~":
+        return home_dir
+    if val.startswith(("~/", "~\\")):
+        return (home_dir / val[2:]).resolve()
+    p = Path(val)
+    if p.is_absolute():
+        return p.resolve()
+    # Relative to directory containing `.agents` (parent of `.agents/skills.json`), falling back to repo_root
+    anchor = manifest_file.parent.parent if manifest_file.parent.name in (
+        ".agents", ".agent", "_agents", "_agent", "config"
+    ) else manifest_file.parent
+    candidate = anchor / val
+    if candidate.exists():
+        return candidate.resolve()
+    return (repo_root / val).resolve()
+
+
+def _matches_manifest_filter(item_dir: Path, patterns: Sequence[str], base_dir: Optional[Path] = None) -> bool:
+    dir_name = item_dir.name
+    posix_full = item_dir.as_posix()
+    rel_posix = ""
+    if base_dir is not None:
+        try:
+            rel_posix = item_dir.relative_to(base_dir).as_posix()
+        except ValueError:
+            rel_posix = ""
+    for pat in patterns:
+        if not isinstance(pat, str) or not pat.strip():
+            continue
+        clean = pat.strip()
+        if "/" not in clean:
+            if dir_name == clean:
+                return True
+        elif clean.startswith("/"):
+            if posix_full.endswith(clean):
+                return True
+        else:
+            if (rel_posix and rel_posix == clean) or posix_full.endswith(clean):
+                return True
+    return False
+
+
+def resolve_json_manifest_dirs(
+    manifest_path: Path,
+    repo_root: Path,
+    home_dir: Path,
+    _visited: Optional[Set[Path]] = None,
+) -> List[Path]:
+    """Resolve child customization directories declared in skills.json or plugins.json."""
+    if not manifest_path.is_file():
+        return []
+    visited = _visited if _visited is not None else set()
+    try:
+        resolved_manifest = manifest_path.resolve()
+    except OSError:
+        return []
+    if resolved_manifest in visited:
+        return []
+    visited.add(resolved_manifest)
+
+    data = _read_json(manifest_path)
+    if not isinstance(data, dict):
+        return []
+
+    collected: List[Path] = []
+    seen_dirs: Set[Path] = set()
+
+    inherits = data.get("inherits")
+    if isinstance(inherits, list):
+        for inh in inherits:
+            if not isinstance(inh, dict) or not isinstance(inh.get("path"), str):
+                continue
+            inh_file = _resolve_manifest_target_path(
+                inh["path"], manifest_path, repo_root, home_dir
+            )
+            inc = inh.get("include_only") if isinstance(inh.get("include_only"), list) else []
+            exc = inh.get("exclude") if isinstance(inh.get("exclude"), list) else []
+            for child_dir in resolve_json_manifest_dirs(inh_file, repo_root, home_dir, visited):
+                if inc and not _matches_manifest_filter(child_dir, inc):
+                    continue
+                if exc and _matches_manifest_filter(child_dir, exc):
+                    continue
+                if child_dir not in seen_dirs:
+                    seen_dirs.add(child_dir)
+                    collected.append(child_dir)
+
+    entries = data.get("entries")
+    if isinstance(entries, list):
+        for ent in entries:
+            if not isinstance(ent, dict) or not isinstance(ent.get("path"), str):
+                continue
+            base_dir = _resolve_manifest_target_path(
+                ent["path"], manifest_path, repo_root, home_dir
+            )
+            if not base_dir.is_dir():
+                continue
+            inc = ent.get("include_only") if isinstance(ent.get("include_only"), list) else []
+            exc = ent.get("exclude") if isinstance(ent.get("exclude"), list) else []
+            for _, child_dir, is_link in _sorted_subdirs(base_dir):
+                if child_dir.name.startswith("."):
+                    continue
+                try:
+                    c_res = child_dir.resolve() if is_link else (base_dir / child_dir.name)
+                except OSError:
+                    continue
+                if inc and not _matches_manifest_filter(c_res, inc, base_dir=base_dir):
+                    continue
+                if exc and _matches_manifest_filter(c_res, exc, base_dir=base_dir):
+                    continue
+                if c_res not in seen_dirs:
+                    seen_dirs.add(c_res)
+                    collected.append(c_res)
+
+    return collected
 
 
 def project_search_roots(project_dir: Path, home_dir: Optional[Path] = None) -> List[Path]:
@@ -1674,8 +1865,12 @@ def project_search_roots(project_dir: Path, home_dir: Optional[Path] = None) -> 
 PROJECT_MCP_JSON_RELS: Tuple[Tuple[str, ...], ...] = (
     (".mcp.json",),
     ("mcp_config.json",),
+    ("opencode.json",),
+    ("opencode.jsonc",),
     (".cursor", "mcp.json"),
     (".vscode", "mcp.json"),
+    (".roo", "mcp.json"),
+    (".github", "copilot-mcp.json"),
     (".gemini", "settings.json"),
     (".zed", "settings.json"),
 )
@@ -1688,9 +1883,28 @@ PROJECT_SKILL_RELS: Tuple[Tuple[str, ...], ...] = (
     (".claude", "skills"),
     (".cursor", "skills"),
     (".codex", "skills"),
+    (".gemini", "skills"),
     (".github", "skills"),
+    (".opencode", "skills"),
+    (".opencode", "skill"),
+    (".roo", "skills"),
+    (".cline", "skills"),
     (".windsurf", "skills"),
     ("skills",),
+)
+
+PROJECT_SKILL_MANIFEST_RELS: Tuple[Tuple[str, ...], ...] = (
+    (".agents", "skills.json"),
+    (".agent", "skills.json"),
+    ("_agents", "skills.json"),
+    ("_agent", "skills.json"),
+)
+
+PROJECT_PLUGIN_MANIFEST_RELS: Tuple[Tuple[str, ...], ...] = (
+    (".agents", "plugins.json"),
+    (".agent", "plugins.json"),
+    ("_agents", "plugins.json"),
+    ("_agent", "plugins.json"),
 )
 
 
@@ -1699,11 +1913,17 @@ def default_discovery_targets(
     home_dir: Path,
     sys_platform: str = sys.platform,
     environ: Optional[Mapping[str, str]] = None,
+    client: str = "auto",
 ) -> Dict[str, List[Tuple[Path, str]]]:
+    env = os.environ if environ is None else environ
+    active_client = detect_active_client(env) if client == "auto" else client
+    include_agy_builtins = active_client in ("all", "antigravity", "unknown")
+
     claude_desktop_cfg, vscode_user_mcp = platform_app_config_paths(
-        home_dir, sys_platform=sys_platform, environ=environ
+        home_dir, sys_platform=sys_platform, environ=env
     )
     roots = project_search_roots(project_dir, home_dir)
+    repo_root = roots[-1]
 
     mcp_json_files: List[Tuple[Path, str]] = [
         (root.joinpath(*rel), "project-mcp") for root in roots for rel in PROJECT_MCP_JSON_RELS
@@ -1714,6 +1934,7 @@ def default_discovery_targets(
             (claude_desktop_cfg, "user-mcp"),
             (home_dir / ".cursor" / "mcp.json", "user-mcp"),
             (home_dir / ".codeium" / "windsurf" / "mcp_config.json", "user-mcp"),
+            (home_dir / ".copilot" / "mcp-config.json", "user-mcp"),
             (home_dir / ".gemini" / "config" / "mcp_config.json", "user-mcp"),
             (home_dir / ".gemini" / "antigravity" / "mcp_config.json", "user-mcp"),
             (home_dir / ".gemini" / "antigravity-cli" / "mcp_config.json", "user-mcp"),
@@ -1723,7 +1944,7 @@ def default_discovery_targets(
     )
     mcp_json_files.extend(
         (path, "user-mcp")
-        for path in platform_extra_mcp_configs(home_dir, sys_platform=sys_platform, environ=environ)
+        for path in platform_extra_mcp_configs(home_dir, sys_platform=sys_platform, environ=env)
     )
 
     mcp_toml_files: List[Tuple[Path, str]] = [
@@ -1734,22 +1955,64 @@ def default_discovery_targets(
     skill_dirs: List[Tuple[Path, str]] = [
         (root.joinpath(*rel), "project-skill") for root in roots for rel in PROJECT_SKILL_RELS
     ]
+    # Expand workspace skills.json manifests
+    for root in roots:
+        for m_rel in PROJECT_SKILL_MANIFEST_RELS:
+            m_file = root.joinpath(*m_rel)
+            for s_dir in resolve_json_manifest_dirs(m_file, repo_root, home_dir):
+                skill_dirs.append((s_dir, "project-skill"))
+
+    xdg_raw = env.get("XDG_CONFIG_HOME", "").strip()
+    opencode_cfg_base = (
+        Path(xdg_raw)
+        if (xdg_raw and not sys_platform.startswith("win") and sys_platform != "darwin")
+        else (home_dir / ".config")
+    )
     skill_dirs.extend(
         [
             (home_dir / ".agents" / "skills", "user-skill"),
             (home_dir / ".claude" / "skills", "user-skill"),
             (home_dir / ".cursor" / "skills", "user-skill"),
             (home_dir / ".codex" / "skills", "user-skill"),
-            (home_dir / ".windsurf" / "skills", "user-skill"),
+            (home_dir / ".copilot" / "skills", "user-skill"),
+            (home_dir / ".gemini" / "skills", "user-skill"),
             (home_dir / ".gemini" / "config" / "skills", "user-skill"),
-            (home_dir / ".gemini" / "antigravity-cli" / "builtin" / "skills", "builtin-skill"),
+            (opencode_cfg_base / "opencode" / "skills", "user-skill"),
+            (opencode_cfg_base / "opencode" / "skill", "user-skill"),
+            (home_dir / ".roo" / "skills", "user-skill"),
+            (home_dir / ".cline" / "skills", "user-skill"),
+            (home_dir / ".windsurf" / "skills", "user-skill"),
         ]
     )
+    # Expand global ~/.gemini/config/skills.json
+    for s_dir in resolve_json_manifest_dirs(
+        home_dir / ".gemini" / "config" / "skills.json", repo_root, home_dir
+    ):
+        skill_dirs.append((s_dir, "user-skill"))
+
+    if include_agy_builtins:
+        skill_dirs.append(
+            (home_dir / ".gemini" / "antigravity-cli" / "builtin" / "skills", "builtin-skill")
+        )
 
     plugin_roots: List[Tuple[Path, str]] = [
-        (home_dir / ".claude" / "plugins", "user-plugin-skill"),
-        (home_dir / ".gemini" / "config" / "plugins", "user-plugin-skill"),
+        (root / ".agents" / "plugins", "project-skill") for root in roots
     ]
+    for root in roots:
+        for pm_rel in PROJECT_PLUGIN_MANIFEST_RELS:
+            pm_file = root.joinpath(*pm_rel)
+            for p_dir in resolve_json_manifest_dirs(pm_file, repo_root, home_dir):
+                plugin_roots.append((p_dir, "project-skill"))
+    plugin_roots.extend(
+        [
+            (home_dir / ".claude" / "plugins", "user-plugin-skill"),
+            (home_dir / ".gemini" / "config" / "plugins", "user-plugin-skill"),
+        ]
+    )
+    for p_dir in resolve_json_manifest_dirs(
+        home_dir / ".gemini" / "config" / "plugins.json", repo_root, home_dir
+    ):
+        plugin_roots.append((p_dir, "user-plugin-skill"))
 
     mcp_schema_dirs: List[Tuple[Path, str]] = [
         (home_dir / ".gemini" / "antigravity-cli" / "mcp", "active-mcp"),
@@ -2114,6 +2377,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include reuse-guard itself in skill discovery results",
     )
+    parser.add_argument(
+        "--client",
+        choices=VALID_CLIENTS,
+        default="auto",
+        help="Active coding agent client for scoping proprietary built-in skills (default: auto)",
+    )
     return parser
 
 
@@ -2188,9 +2457,13 @@ def reconcile_mcp_schema_entries(
     return reconciled
 
 
-def scan_default_targets(project_dir: Path, home_dir: Path) -> List[Dict[str, Any]]:
+def scan_default_targets(
+    project_dir: Path,
+    home_dir: Path,
+    client: str = "auto",
+) -> List[Dict[str, Any]]:
     """Run every default discovery target once (deduplicated by resolved path)."""
-    targets = default_discovery_targets(project_dir, home_dir)
+    targets = default_discovery_targets(project_dir, home_dir, client=client)
     known_plugin_names: Set[str] = set()
     handlers: Dict[str, Callable[[Path, str], List[Dict[str, Any]]]] = {
         "mcp_json": lambda path, label: extract_mcp_entries_from_file(
@@ -2254,7 +2527,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         warnings.append(str(exc))
 
     if not args.no_default_paths:
-        raw_entries.extend(scan_default_targets(project_dir, Path.home()))
+        raw_entries.extend(scan_default_targets(project_dir, Path.home(), client=args.client))
 
     try:
         raw_entries.extend(collect_custom_paths(args.extra_path, project_dir=project_dir))

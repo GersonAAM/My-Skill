@@ -1555,6 +1555,99 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
             0.90,
         )
 
+    # [P13] OpenCode, Copilot, Gemini CLI, Cline/Roo, skills.json manifests, and --client scoping
+    def test_opencode_manifests_and_client_builtin_scoping(self) -> None:
+        fake_home = self.base / "home"
+        repo = self.base / "repo"
+        (repo / ".git").mkdir(parents=True)
+
+        # 1. OpenCode opencode.jsonc with array command + positional secret + disabled entry
+        (repo / "opencode.jsonc").write_text(
+            '{\n  // OpenCode config\n  "mcp": {\n'
+            '    "oc-pg": {"type": "local", "command": ["npx", "-y", "@acme/pg-mcp", "pos_secret_oc"]},\n'
+            '    "oc-off": {"type": "local", "command": ["npx", "off-mcp"], "enabled": false}\n'
+            "  }\n}\n",
+            encoding="utf-8",
+        )
+        oc_entries = scan_local.extract_mcp_entries_from_file(repo / "opencode.jsonc", "project-mcp")
+        self.assertEqual([e["name"] for e in oc_entries], ["oc-pg"])
+        self.assertEqual(oc_entries[0]["summary"], "MCP server (npx @acme/pg-mcp)")
+        self.assertNotIn("pos_secret_oc", json.dumps(oc_entries))
+
+        # 2. .agents/skills.json with inherits + include_only + exclude + cycle safety
+        shared_skills = self.base / "shared-skills"
+        for sname in ("keep-skill", "drop-skill", "extra-skill"):
+            sdir = shared_skills / sname
+            sdir.mkdir(parents=True)
+            (sdir / "SKILL.md").write_text(
+                f"---\nname: {sname}\ndescription: Skill {sname}\n---\n", encoding="utf-8"
+            )
+
+        base_manifest = self.base / "base_skills.json"
+        (repo / ".agents").mkdir(parents=True)
+        proj_manifest = repo / ".agents" / "skills.json"
+        base_manifest.write_text(
+            json.dumps(
+                {
+                    "inherits": [{"path": str(proj_manifest)}],  # cycle test
+                    "entries": [{"path": str(shared_skills), "exclude": ["drop-skill"]}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        proj_manifest.write_text(
+            json.dumps(
+                {
+                    "inherits": [
+                        {"path": str(base_manifest), "include_only": ["keep-skill"]}
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 3. Antigravity builtin skill vs user Gemini CLI / Copilot / OpenCode skills
+        agy_builtin = fake_home / ".gemini" / "antigravity-cli" / "builtin" / "skills" / "agy-internal"
+        agy_builtin.mkdir(parents=True)
+        (agy_builtin / "SKILL.md").write_text(
+            "---\nname: agy-internal\ndescription: Proprietary Antigravity UI skill\n---\n",
+            encoding="utf-8",
+        )
+        gem_skill = fake_home / ".gemini" / "skills" / "gem-cli-skill"
+        gem_skill.mkdir(parents=True)
+        (gem_skill / "SKILL.md").write_text(
+            "---\nname: gem-cli-skill\ndescription: Gemini CLI user skill\n---\n",
+            encoding="utf-8",
+        )
+        cop_mcp = fake_home / ".copilot" / "mcp-config.json"
+        cop_mcp.parent.mkdir(parents=True)
+        cop_mcp.write_text(
+            json.dumps({"mcpServers": {"copilot-gh": {"command": "npx", "args": ["gh-mcp"]}}}),
+            encoding="utf-8",
+        )
+
+        # Client = claude excludes Antigravity's proprietary builtin skills while keeping user tools
+        claude_found = scan_local.deduplicate_tools(
+            scan_local.scan_default_targets(repo, fake_home, client="claude")
+        )
+        claude_names = {e["name"] for e in claude_found}
+        self.assertIn("oc-pg", claude_names)
+        self.assertIn("keep-skill", claude_names)
+        self.assertIn("gem-cli-skill", claude_names)
+        self.assertIn("copilot-gh", claude_names)
+        self.assertNotIn("drop-skill", claude_names)
+        self.assertNotIn("extra-skill", claude_names)
+        self.assertNotIn("agy-internal", claude_names)
+
+        # Client = antigravity includes Antigravity builtin skills
+        agy_found = scan_local.deduplicate_tools(
+            scan_local.scan_default_targets(repo, fake_home, client="antigravity")
+        )
+        self.assertIn("agy-internal", {e["name"] for e in agy_found})
+        self.assertEqual(scan_local.detect_active_client({"CLAUDECODE": "1"}), "claude")
+        self.assertEqual(scan_local.detect_active_client({"CURSOR_TRACE_ID": "abc"}), "cursor")
+        self.assertEqual(scan_local.detect_active_client({"OPENCODE": "1"}), "opencode")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+"""Read-only Phase 2 Security Gate & Decision Matrix auditor for external or local candidates.
+
+Zero external dependencies (Python 3.8+ standard library only).
+Inspects a GitHub repository (`owner/repo`, `owner/repo@skill`, `gh:owner/repo`, or GitHub URL)
+or a local directory without cloning or executing third-party code, checking:
+1. License classification (Permissive pass vs. Weak-copyleft caution vs. Missing/GPL blocker)
+2. Maintenance activity (`pushedAt` age and archived status)
+3. Dependency footprint (`package.json`, `pyproject.toml`, `requirements.txt`)
+4. Security Gate red flags (`preinstall`/`postinstall` hooks, `setup.py` network/exec calls,
+   `curl | sh` remote shell patterns, base64-encoded exec payloads)
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from _common import abs_path  # noqa: E402
+
+HTTP_USER_AGENT = "reuse-guard/1.1 (stdlib-only; +https://github.com/GersonAAM/My-Skill)"
+MAX_INSPECT_BYTES = 131072
+
+PERMISSIVE_LICENSES: Set[str] = {
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BlueOak-1.0.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unlicense",
+    "Zlib",
+}
+WEAK_COPYLEFT_LICENSES: Set[str] = {
+    "EPL-2.0",
+    "LGPL-2.1",
+    "LGPL-2.1-only",
+    "LGPL-2.1-or-later",
+    "LGPL-3.0",
+    "LGPL-3.0-only",
+    "LGPL-3.0-or-later",
+    "MPL-2.0",
+}
+STRONG_COPYLEFT_PREFIXES = ("AGPL", "GPL", "SSPL", "CC-BY-NC", "BUSL")
+
+GITHUB_REPO_RE = re.compile(
+    r"^(?:https?://github\.com/|gh:|github:)?"
+    r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)"
+    r"/([A-Za-z0-9._-]+?)(?:\.git)?(?:@([A-Za-z0-9._-]+))?/?$"
+)
+
+INSTALL_LIFECYCLE_KEYS = ("preinstall", "install", "postinstall")
+SUSPICIOUS_HOOK_RE = re.compile(
+    r"\b(?:curl|wget|powershell|pwsh|invoke-webrequest|invoke-expression|iex|"
+    r"nc|ncat|bash\s+-c|sh\s+-c|node\s+-e|python3?\s+-c|base64|atob|eval)\b",
+    re.IGNORECASE,
+)
+PIPE_TO_SHELL_RE = re.compile(
+    r"\b(?:curl|wget)\b[^\n|]{0,160}\|\s*(?:sudo\s+)?(?:ba)?sh\b|"
+    r"\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]{0,160}\|\s*(?:iex|invoke-expression)\b",
+    re.IGNORECASE,
+)
+SETUP_PY_EXEC_RE = re.compile(
+    r"\b(?:urllib\.request|urlopen|requests\.(?:get|post)|subprocess\.(?:Popen|run|call|check_output)|"
+    r"os\.system|socket\.connect|base64\.b64decode)\b"
+)
+PYPROJECT_DEP_LINE_RE = re.compile(r'^\s*["\']([A-Za-z0-9][A-Za-z0-9._-]*)')
+REQ_LINE_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+
+
+def parse_github_target(target: str) -> Optional[Tuple[str, str, Optional[str]]]:
+    """Return (owner, repo, optional_subskill) if target references a GitHub repo, else None."""
+    cleaned = target.strip()
+    if Path(os.path.expanduser(cleaned)).exists():
+        return None
+    match = GITHUB_REPO_RE.match(cleaned)
+    if not match:
+        return None
+    return match.group(1), match.group(2), match.group(3)
+
+
+def classify_license(spdx_id: str) -> Tuple[str, str]:
+    """Return (signal, detail) where signal is 'pass', 'caution', or 'blocker'."""
+    lic = (spdx_id or "NONE").strip()
+    if not lic or lic.upper() in ("NONE", "NOASSERTION", "OTHER"):
+        return "blocker", f"Missing or non-standard SPDX license ('{lic or 'NONE'}')."
+    if lic in PERMISSIVE_LICENSES:
+        return "pass", f"Permissive OSI license ({lic})."
+    if lic in WEAK_COPYLEFT_LICENSES:
+        return "caution", f"Weak copyleft license ({lic}); keep isolated behind CLI/process boundary."
+    upper = lic.upper()
+    if upper.startswith(STRONG_COPYLEFT_PREFIXES):
+        return "blocker", f"Restrictive or strong copyleft license ({lic})."
+    return "caution", f"Unrecognized SPDX license ({lic}); verify redistribution terms manually."
+
+
+def classify_maintenance(pushed_iso: str, is_archived: bool, now: Optional[datetime] = None) -> Tuple[str, str]:
+    if is_archived:
+        return "blocker", "Repository is archived (read-only / unmaintained)."
+    if not pushed_iso:
+        return "caution", "Last code push timestamp unavailable."
+    ref_now = now or datetime.now(timezone.utc)
+    date_part = pushed_iso[:10]
+    try:
+        pushed_dt = datetime.strptime(date_part, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        days = max(0, (ref_now - pushed_dt).days)
+    except ValueError:
+        return "caution", f"Could not parse pushed date '{pushed_iso}'."
+    if days <= 365:
+        return "pass", f"Active commits within 12 months (last push {date_part}, {days}d ago)."
+    if days <= 730:
+        return "caution", f"Quiet for {days}d (last push {date_part}); acceptable only for small stable utilities."
+    return "caution", f"Stale for {days}d (last push {date_part}); check API compatibility before reusing."
+
+
+def analyze_manifests_and_red_flags(files: Dict[str, str]) -> Dict[str, Any]:
+    """Inspect manifest and doc texts for dependency footprint and Security Gate red flags."""
+    red_flags: List[str] = []
+    dep_count = 0
+    ecosystems: List[str] = []
+
+    pkg_raw = files.get("package.json")
+    if pkg_raw:
+        ecosystems.append("node")
+        try:
+            pkg = json.loads(pkg_raw.lstrip("\ufeff"))
+        except json.JSONDecodeError:
+            pkg = None
+        if isinstance(pkg, dict):
+            deps = pkg.get("dependencies")
+            if isinstance(deps, dict):
+                dep_count += len(deps)
+            scripts = pkg.get("scripts")
+            if isinstance(scripts, dict):
+                for hook in INSTALL_LIFECYCLE_KEYS:
+                    cmd_val = scripts.get(hook)
+                    if isinstance(cmd_val, str) and cmd_val.strip():
+                        snippet = " ".join(cmd_val.strip().split())[:100]
+                        if SUSPICIOUS_HOOK_RE.search(cmd_val):
+                            red_flags.append(
+                                f"BLOCKER: package.json '{hook}' executes suspicious shell/network payload: `{snippet}`"
+                            )
+                        else:
+                            red_flags.append(
+                                f"CAUTION: package.json defines lifecycle hook '{hook}': `{snippet}`"
+                            )
+
+    pyproject_raw = files.get("pyproject.toml")
+    if pyproject_raw:
+        ecosystems.append("python")
+        in_deps = False
+        for line in pyproject_raw.splitlines():
+            stripped = line.strip()
+            if not in_deps and re.match(r"^dependencies\s*=\s*\[", stripped):
+                in_deps = True
+                inline = stripped.split("[", 1)[1]
+                for item in inline.split(","):
+                    if PYPROJECT_DEP_LINE_RE.match(item):
+                        dep_count += 1
+                if "]" in inline:
+                    in_deps = False
+                continue
+            if in_deps:
+                if stripped.startswith("]"):
+                    in_deps = False
+                    continue
+                if not stripped.startswith("#") and PYPROJECT_DEP_LINE_RE.match(stripped):
+                    dep_count += 1
+
+    req_raw = files.get("requirements.txt")
+    if req_raw:
+        if "python" not in ecosystems:
+            ecosystems.append("python")
+        for line in req_raw.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", "-")):
+                continue
+            if REQ_LINE_RE.match(stripped):
+                dep_count += 1
+
+    setup_raw = files.get("setup.py")
+    if setup_raw:
+        if "python" not in ecosystems:
+            ecosystems.append("python")
+        hits = sorted(set(SETUP_PY_EXEC_RE.findall(setup_raw)))
+        if hits:
+            red_flags.append(
+                f"BLOCKER: setup.py contains install-time exec/network/decode calls ({', '.join(hits[:4])})."
+            )
+
+    for doc_name in ("SKILL.md", "README.md"):
+        doc_raw = files.get(doc_name)
+        if doc_raw and PIPE_TO_SHELL_RE.search(doc_raw):
+            red_flags.append(
+                f"BLOCKER: {doc_name} contains remote pipe-to-shell instructions (`curl/wget | sh` or `iwr | iex`)."
+            )
+
+    has_blocker_flag = any(flag.startswith("BLOCKER:") for flag in red_flags)
+    if has_blocker_flag:
+        sec_signal = "blocker"
+    elif red_flags:
+        sec_signal = "caution"
+    else:
+        sec_signal = "pass"
+
+    if dep_count <= 10:
+        foot_signal = "pass"
+        foot_detail = f"Minimal direct runtime dependencies ({dep_count})."
+    elif dep_count <= 25:
+        foot_signal = "caution"
+        foot_detail = f"Moderate direct dependency tree ({dep_count} packages)."
+    else:
+        foot_signal = "caution"
+        foot_detail = f"Heavy direct dependency footprint ({dep_count} packages); check for bloat."
+
+    return {
+        "ecosystems": ecosystems or ["unknown"],
+        "direct_dependencies": dep_count,
+        "footprint_signal": foot_signal,
+        "footprint_detail": foot_detail,
+        "security_signal": sec_signal,
+        "red_flags": red_flags,
+    }
+
+
+def _github_get_json(url: str, timeout_sec: int) -> Tuple[Optional[Any], Optional[str]]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": HTTP_USER_AGENT,
+    }
+    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = Request(url, headers=headers, method="GET")
+    try:
+        with urlopen(req, timeout=max(1, timeout_sec)) as resp:
+            raw = resp.read(MAX_INSPECT_BYTES * 2).decode("utf-8", errors="replace")
+        return json.loads(raw), None
+    except HTTPError as exc:
+        return None, f"HTTP {exc.code}: {exc.reason}"
+    except URLError as exc:
+        return None, f"Network unavailable: {exc.reason}"
+    except (OSError, ValueError) as exc:
+        return None, str(exc)
+
+
+def _fetch_github_file(owner: str, repo: str, rel_path: str, timeout_sec: int) -> Optional[str]:
+    url = f"https://api.github.com/repos/{quote(owner)}/{quote(repo)}/contents/{quote(rel_path)}"
+    data, err = _github_get_json(url, timeout_sec=timeout_sec)
+    if err or not isinstance(data, dict):
+        return None
+    if data.get("encoding") == "base64" and isinstance(data.get("content"), str):
+        try:
+            raw_bytes = base64.b64decode(data["content"])[:MAX_INSPECT_BYTES]
+            return raw_bytes.decode("utf-8-sig", errors="replace")
+        except (ValueError, OSError):
+            return None
+    return None
+
+
+def inspect_local_directory(target_dir: Path) -> Dict[str, Any]:
+    files: Dict[str, str] = {}
+    for fname in ("package.json", "pyproject.toml", "requirements.txt", "setup.py", "SKILL.md", "README.md"):
+        candidate = target_dir / fname
+        if candidate.is_file():
+            try:
+                with candidate.open("r", encoding="utf-8-sig", errors="replace") as handle:
+                    files[fname] = handle.read(MAX_INSPECT_BYTES)
+            except OSError:
+                pass
+
+    license_spdx = "NONE"
+    for lic_name in ("LICENSE", "LICENSE.md", "LICENSE.txt"):
+        lic_file = target_dir / lic_name
+        if lic_file.is_file():
+            try:
+                head = lic_file.read_text(encoding="utf-8-sig", errors="replace")[:2048]
+            except OSError:
+                head = ""
+            if "MIT License" in head or "Permission is hereby granted, free of charge" in head:
+                license_spdx = "MIT"
+            elif "Apache License" in head and "Version 2.0" in head:
+                license_spdx = "Apache-2.0"
+            elif "BSD" in head:
+                license_spdx = "BSD-3-Clause"
+            elif "Mozilla Public License" in head:
+                license_spdx = "MPL-2.0"
+            elif "GNU AFFERO GENERAL PUBLIC LICENSE" in head.upper():
+                license_spdx = "AGPL-3.0"
+            elif "GNU GENERAL PUBLIC LICENSE" in head.upper():
+                license_spdx = "GPL-3.0"
+            else:
+                license_spdx = "OTHER"
+            break
+
+    lic_sig, lic_detail = classify_license(license_spdx)
+    manifest_audit = analyze_manifests_and_red_flags(files)
+    blockers: List[str] = []
+    if lic_sig == "blocker":
+        blockers.append(lic_detail)
+    blockers.extend(f for f in manifest_audit["red_flags"] if f.startswith("BLOCKER:"))
+
+    return {
+        "status": "ok",
+        "source": "local",
+        "candidate": target_dir.name,
+        "path": str(target_dir),
+        "license": {"spdx": license_spdx, "signal": lic_sig, "detail": lic_detail},
+        "maintenance": {"pushed": "", "archived": False, "signal": "pass", "detail": "Local directory."},
+        "footprint": {
+            "ecosystems": manifest_audit["ecosystems"],
+            "direct_dependencies": manifest_audit["direct_dependencies"],
+            "signal": manifest_audit["footprint_signal"],
+            "detail": manifest_audit["footprint_detail"],
+        },
+        "security": {
+            "signal": manifest_audit["security_signal"],
+            "red_flags": manifest_audit["red_flags"],
+        },
+        "inspected_files": sorted(files.keys()),
+        "eligible_for_reuse": len(blockers) == 0,
+        "blockers": blockers,
+    }
+
+
+def inspect_github_repo(
+    owner: str,
+    repo: str,
+    subskill: Optional[str],
+    timeout_sec: int,
+) -> Dict[str, Any]:
+    meta_url = f"https://api.github.com/repos/{quote(owner)}/{quote(repo)}"
+    meta, err = _github_get_json(meta_url, timeout_sec=timeout_sec)
+    if err or not isinstance(meta, dict):
+        return {
+            "status": "unavailable",
+            "candidate": f"{owner}/{repo}",
+            "error": err or "Could not fetch GitHub repository metadata",
+        }
+
+    lic_obj = meta.get("license")
+    raw_spdx = "NONE"
+    if isinstance(lic_obj, dict):
+        raw_spdx = str(lic_obj.get("spdx_id") or lic_obj.get("key") or "NONE")
+        if raw_spdx == "NOASSERTION":
+            raw_spdx = "NONE"
+    pushed_raw = str(meta.get("pushed_at") or "")
+    pushed_date = pushed_raw[:10] if len(pushed_raw) >= 10 else pushed_raw
+    is_archived = bool(meta.get("archived"))
+    stars = int(meta.get("stargazers_count", 0) or 0)
+    html_url = str(meta.get("html_url") or f"https://github.com/{owner}/{repo}")
+
+    probe_paths = ["package.json", "pyproject.toml", "requirements.txt", "setup.py", "README.md", "SKILL.md"]
+    if subskill:
+        probe_paths.append(f"skills/{subskill}/SKILL.md")
+
+    files: Dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = {p: pool.submit(_fetch_github_file, owner, repo, p, timeout_sec) for p in probe_paths}
+        for p, fut in futs.items():
+            content = fut.result()
+            if content is not None:
+                key = "SKILL.md" if p.endswith("/SKILL.md") and "SKILL.md" not in files else p
+                files[key] = content
+
+    lic_sig, lic_detail = classify_license(raw_spdx)
+    maint_sig, maint_detail = classify_maintenance(pushed_raw, is_archived)
+    manifest_audit = analyze_manifests_and_red_flags(files)
+
+    blockers: List[str] = []
+    if lic_sig == "blocker":
+        blockers.append(lic_detail)
+    if maint_sig == "blocker":
+        blockers.append(maint_detail)
+    blockers.extend(f for f in manifest_audit["red_flags"] if f.startswith("BLOCKER:"))
+
+    label = f"{owner}/{repo}@{subskill}" if subskill else f"{owner}/{repo}"
+    return {
+        "status": "ok",
+        "source": "github",
+        "candidate": label,
+        "url": html_url,
+        "stars": stars,
+        "description": " ".join(str(meta.get("description") or "").split())[:160],
+        "license": {"spdx": raw_spdx, "signal": lic_sig, "detail": lic_detail},
+        "maintenance": {
+            "pushed": pushed_date,
+            "archived": is_archived,
+            "signal": maint_sig,
+            "detail": maint_detail,
+        },
+        "footprint": {
+            "ecosystems": manifest_audit["ecosystems"],
+            "direct_dependencies": manifest_audit["direct_dependencies"],
+            "signal": manifest_audit["footprint_signal"],
+            "detail": manifest_audit["footprint_detail"],
+        },
+        "security": {
+            "signal": manifest_audit["security_signal"],
+            "red_flags": manifest_audit["red_flags"],
+        },
+        "inspected_files": sorted(files.keys()),
+        "eligible_for_reuse": len(blockers) == 0,
+        "blockers": blockers,
+    }
+
+
+def format_markdown_proposal(report: Dict[str, Any]) -> str:
+    if report.get("status") != "ok":
+        return f"### Reuse Guard Audit Unavailable\n- **Candidate:** `{report.get('candidate')}`\n- **Reason:** {report.get('error')}"
+    verdict_hint = "REUSE / FORK (Verify >=80% Functional Fit)" if report["eligible_for_reuse"] else "DISQUALIFIED (Blocker Detected -> BUILD)"
+    url_part = f" ({report['url']})" if report.get("url") else f" (`{report.get('path', '')}`)"
+    stars = report.get("stars", "n/a")
+    pushed = report["maintenance"].get("pushed") or "local"
+    lic = report["license"]["spdx"]
+    deps = report["footprint"]["direct_dependencies"]
+    ecos = ", ".join(report["footprint"]["ecosystems"])
+    lines = [
+        f"### Reuse Guard Proposal: [{verdict_hint}]",
+        f"- **Candidate:** `{report['candidate']}`{url_part}",
+        "- **Functional Fit:** `<verify N of M required capabilities>`",
+        f"- **License & Activity:** `{lic}` ({report['license']['signal']}) | Stars: `{stars}` | Last code push: `{pushed}` ({report['maintenance']['signal']})",
+        f"- **Footprint & Security:** Ecosystems: `{ecos}` | Direct deps: `{deps}` ({report['footprint']['signal']}) | Security: `{report['security']['signal']}`",
+    ]
+    if report["security"]["red_flags"]:
+        for rf in report["security"]["red_flags"]:
+            lines.append(f"  - {rf}")
+    if report["blockers"]:
+        lines.append(f"- **Blockers:** {'; '.join(report['blockers'])}")
+    else:
+        lines.append("- **Approval Needed:** Install/enable this tool? (yes/no)")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Static read-only Security Gate & Decision Matrix auditor for external repos or local dirs."
+    )
+    parser.add_argument(
+        "--target",
+        "-t",
+        required=True,
+        help="GitHub repo (`owner/repo`, `owner/repo@skill`, URL) or local directory path",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=10,
+        help="HTTP timeout in seconds for GitHub API requests (default: 10)",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("json", "markdown"),
+        default="json",
+        help="Output format: structured json (default) or Security Gate markdown template",
+    )
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    gh_target = parse_github_target(args.target)
+    if gh_target is not None:
+        owner, repo, subskill = gh_target
+        report = inspect_github_repo(owner, repo, subskill, timeout_sec=args.timeout)
+    else:
+        local_dir = abs_path(args.target)
+        if not local_dir.is_dir():
+            err = {
+                "status": "error",
+                "error": f"Target '{args.target}' is neither a GitHub owner/repo nor an existing local directory.",
+            }
+            print(json.dumps(err, ensure_ascii=False), file=sys.stderr)
+            return 1
+        report = inspect_local_directory(local_dir)
+
+    if args.format == "markdown":
+        print(format_markdown_proposal(report))
+    else:
+        print(json.dumps(report, ensure_ascii=False))
+    return 0 if report.get("status") == "ok" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

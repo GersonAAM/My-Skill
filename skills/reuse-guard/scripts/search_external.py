@@ -19,6 +19,9 @@ import shutil
 import subprocess
 import sys
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
@@ -42,9 +45,20 @@ LINE_DECORATION_RE = re.compile(r"^[\s\-─│└├•*>]*(?:\d+[.)]\s*)?(?:npx
 NPX_SKILLS_ADD_RE = re.compile(r"\bnpx\s+skills\s+add\b")
 QUERY_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9.+#-]*")
 SPANISH_STOPWORDS = {
-    "a", "al", "con", "crear", "de", "del", "el", "en", "hacer", "la", "las", "los",
-    "para", "por", "que", "un", "una", "unos", "unas", "y",
+    "a", "al", "como", "con", "crear", "de", "del", "desde", "el", "en", "entre",
+    "hacer", "hacia", "herramienta", "herramientas", "la", "las", "los", "mediante",
+    "nueva", "nuevo", "o", "para", "por", "que", "servidor", "sin", "sobre", "un",
+    "una", "unas", "unos", "usar", "utilidad", "y",
 }
+SPANISH_ONLY_INDICATORS = {
+    "como", "crear", "del", "desde", "hacer", "hacia", "herramienta", "herramientas",
+    "las", "los", "mediante", "nueva", "nuevo", "para", "por", "que", "servidor",
+    "sobre", "una", "unas", "unos", "usar", "utilidad",
+}
+
+GITHUB_SEARCH_API = "https://api.github.com/search/repositories"
+MCP_REGISTRY_API = "https://registry.modelcontextprotocol.io/v0/servers"
+HTTP_USER_AGENT = "reuse-guard/1.1 (stdlib-only; +https://github.com/GersonAAM/My-Skill)"
 
 TupleResult = Tuple[int, str, str]
 
@@ -53,11 +67,20 @@ def strip_ansi(text: str) -> str:
     return ANSI_ESCAPE_RE.sub("", text)
 
 
-def run_cmd(cmd: List[str], timeout_sec: int) -> TupleResult:
+def run_cmd(
+    cmd: List[str],
+    timeout_sec: int,
+    extra_env: Optional[Dict[str, str]] = None,
+) -> TupleResult:
     try:
         env = dict(os.environ)
         env["NO_COLOR"] = "1"
-        env["CI"] = "1"
+        env["GH_PROMPT_DISABLED"] = "1"
+        env["NPM_CONFIG_UPDATE_NOTIFIER"] = "false"
+        env["NPM_CONFIG_FUND"] = "false"
+        env["NPM_CONFIG_AUDIT"] = "false"
+        if extra_env:
+            env.update(extra_env)
         proc = subprocess.run(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -76,6 +99,31 @@ def run_cmd(cmd: List[str], timeout_sec: int) -> TupleResult:
         return 124, "", f"Timed out after {timeout_sec}s"
     except OSError as exc:
         return 127, "", str(exc)
+
+
+def http_get_json(
+    url: str,
+    timeout_sec: int,
+    headers: Optional[Dict[str, str]] = None,
+) -> Tuple[Optional[Any], Optional[str]]:
+    """Zero-dependency stdlib HTTPS JSON reader; returns (parsed_json, error_message)."""
+    req_headers = {
+        "Accept": "application/json",
+        "User-Agent": HTTP_USER_AGENT,
+    }
+    if headers:
+        req_headers.update(headers)
+    req = Request(url, headers=req_headers, method="GET")
+    try:
+        with urlopen(req, timeout=max(1, timeout_sec)) as resp:
+            raw = resp.read(524288).decode("utf-8", errors="replace")
+        return json.loads(raw), None
+    except HTTPError as exc:
+        return None, f"HTTP {exc.code}: {exc.reason}"
+    except URLError as exc:
+        return None, f"Network unavailable: {exc.reason}"
+    except (OSError, ValueError) as exc:
+        return None, str(exc)
 
 
 def _skill_id_at_line_start(line_without_urls: str) -> Optional[str]:
@@ -158,9 +206,11 @@ def translate_query(query: str) -> str:
     """
     folded = fold_accents(query.lower())
     replaced = apply_phrase_replacements(folded)
-    translated_any = replaced != folded
+    raw_tokens = QUERY_TOKEN_RE.findall(replaced)
+    has_spanish_indicator = any(tok in SPANISH_ONLY_INDICATORS for tok in raw_tokens)
+    translated_any = (replaced != folded) or has_spanish_indicator
     out: List[str] = []
-    for tok in QUERY_TOKEN_RE.findall(replaced):
+    for tok in raw_tokens:
         if tok in ES_TO_EN:
             translated_any = True
             tok = ES_TO_EN[tok]
@@ -172,15 +222,39 @@ def translate_query(query: str) -> str:
     return " ".join(kept) if kept else query
 
 
+def _find_cached_skills_binary() -> Optional[str]:
+    """Locate a locally cached `skills` binary without spawning `npx` or hitting the network."""
+    exe_names = ("skills.cmd", "skills.exe", "skills") if os.name == "nt" else ("skills",)
+    local_bin = Path.cwd() / "node_modules" / ".bin"
+    for name in exe_names:
+        cand = local_bin / name
+        if cand.is_file() and os.access(str(cand), os.X_OK):
+            return str(cand)
+    npx_cache = Path.home() / ".npm" / "_npx"
+    if npx_cache.is_dir():
+        try:
+            for child in npx_cache.iterdir():
+                bin_dir = child / "node_modules" / ".bin"
+                for name in exe_names:
+                    cand = bin_dir / name
+                    if cand.is_file() and os.access(str(cand), os.X_OK):
+                        return str(cand)
+        except OSError:
+            pass
+    return None
+
+
 def search_skills_registry(
     query: str,
     limit: int,
     timeout_sec: int,
     allow_npx_dl: bool = False,
 ) -> Dict[str, Any]:
-    skills_bin = shutil.which("skills")
+    skills_bin = shutil.which("skills") or _find_cached_skills_binary()
+    extra_env: Dict[str, str] = {"CI": "1"}
     if skills_bin:
         cmd = [skills_bin, "find", query]
+        effective_timeout = timeout_sec
     else:
         npx_bin = shutil.which("npx")
         if not npx_bin:
@@ -191,11 +265,33 @@ def search_skills_registry(
             }
         if allow_npx_dl:
             cmd = [npx_bin, "--yes", "skills", "find", query]
+            effective_timeout = timeout_sec
         else:
             cmd = [npx_bin, "--no-install", "skills", "find", query]
+            extra_env["NPM_CONFIG_OFFLINE"] = "true"
+            extra_env["NPM_CONFIG_PREFER_OFFLINE"] = "true"
+            # Cap uncached npx --no-install probing so offline/sandbox runs never stall 15s
+            effective_timeout = min(timeout_sec, 5)
 
-    code, stdout, stderr = run_cmd(cmd, timeout_sec=timeout_sec)
+    code, stdout, stderr = run_cmd(cmd, timeout_sec=effective_timeout, extra_env=extra_env)
     if code != 0:
+        clean_err = " ".join(stderr.strip().split())[:160]
+        if code == 124:
+            return {
+                "available": False,
+                "reason": f"skills lookup timed out ({clean_err or 'network/sandbox blocked'})",
+                "results": [],
+            }
+        lower_err = clean_err.lower()
+        if any(
+            net_marker in lower_err
+            for net_marker in ("eai_again", "enotfound", "econnrefused", "etimedout", "enetunreach")
+        ):
+            return {
+                "available": False,
+                "reason": f"network unavailable for skills registry ({clean_err})",
+                "results": [],
+            }
         if not skills_bin and not allow_npx_dl:
             return {
                 "available": False,
@@ -205,13 +301,88 @@ def search_skills_registry(
                 ),
                 "results": [],
             }
-        msg = " ".join(stderr.strip().split())[:160] or f"exit code {code}"
-        return {"available": True, "error": msg, "results": []}
+        return {"available": True, "error": clean_err or f"exit code {code}", "results": []}
 
     return {
         "available": True,
         "results": parse_skills_find_output(stdout, limit=limit),
     }
+
+
+def _search_github_rest_fallback(
+    query: str,
+    limit: int,
+    timeout_sec: int,
+    sort_by: str = "best-match",
+    include_archived: bool = False,
+) -> Dict[str, Any]:
+    """Zero-dependency GitHub REST API fallback when `gh` is missing or unauthenticated."""
+    fetch_limit = min(max(limit + 3, 5), 20)
+    gh_q = query if include_archived else f"{query} archived:false"
+    params: Dict[str, str] = {"q": gh_q, "per_page": str(fetch_limit)}
+    if sort_by in ("stars", "updated"):
+        params["sort"] = sort_by
+    url = f"{GITHUB_SEARCH_API}?{urlencode(params)}"
+
+    headers: Dict[str, str] = {"Accept": "application/vnd.github+json"}
+    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    data, err = http_get_json(url, timeout_sec=timeout_sec, headers=headers)
+    if err or not isinstance(data, dict):
+        return {
+            "available": False,
+            "reason": f"GitHub REST fallback unavailable ({err or 'invalid response'})",
+            "results": [],
+        }
+
+    raw_items = data.get("items")
+    if not isinstance(raw_items, list):
+        return {"available": True, "sort": sort_by, "via": "github-rest-api", "results": []}
+
+    repos: List[Dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("archived") and not include_archived:
+            continue
+        lic_obj = item.get("license")
+        license_key = "NONE"
+        if isinstance(lic_obj, dict):
+            raw_spdx = str(lic_obj.get("spdx_id") or lic_obj.get("key") or "NONE")
+            license_key = "NONE" if raw_spdx == "NOASSERTION" else raw_spdx
+        pushed_raw = str(item.get("pushed_at") or "")
+        pushed_date = pushed_raw[:10] if len(pushed_raw) >= 10 else pushed_raw
+        repos.append(
+            {
+                "repo": str(item.get("full_name") or ""),
+                "stars": int(item.get("stargazers_count", 0) or 0),
+                "license": license_key,
+                "pushed": pushed_date,
+                "url": str(item.get("html_url") or ""),
+                "description": " ".join(str(item.get("description") or "").split())[:140],
+            }
+        )
+        if len(repos) >= limit:
+            break
+
+    return {"available": True, "sort": sort_by, "via": "github-rest-api", "results": repos}
+
+
+def _should_fallback_from_gh_error(stderr_msg: str) -> bool:
+    low = stderr_msg.lower()
+    return any(
+        marker in low
+        for marker in (
+            "gh_token",
+            "auth login",
+            "not logged in",
+            "authentication",
+            "http 401",
+            "bad credentials",
+        )
+    )
 
 
 def search_github_repos(
@@ -223,7 +394,13 @@ def search_github_repos(
 ) -> Dict[str, Any]:
     gh_bin = shutil.which("gh")
     if not gh_bin:
-        return {"available": False, "reason": "gh CLI not found in PATH", "results": []}
+        return _search_github_rest_fallback(
+            query,
+            limit=limit,
+            timeout_sec=timeout_sec,
+            sort_by=sort_by,
+            include_archived=include_archived,
+        )
 
     fetch_limit = min(max(limit + 3, 5), 20)
     cmd = [
@@ -242,6 +419,21 @@ def search_github_repos(
     code, stdout, stderr = run_cmd(cmd, timeout_sec=timeout_sec)
     if code != 0:
         msg = " ".join(stderr.strip().split())[:180] or f"exit code {code}"
+        if _should_fallback_from_gh_error(msg):
+            fallback = _search_github_rest_fallback(
+                query,
+                limit=limit,
+                timeout_sec=timeout_sec,
+                sort_by=sort_by,
+                include_archived=include_archived,
+            )
+            if fallback.get("available"):
+                return fallback
+            return {
+                "available": False,
+                "reason": f"gh not authenticated and {fallback.get('reason', 'REST fallback unavailable')}",
+                "results": [],
+            }
         return {"available": True, "error": msg, "results": []}
 
     try:
@@ -279,6 +471,55 @@ def search_github_repos(
     return {"available": True, "sort": sort_by, "results": repos}
 
 
+def search_mcp_registry(
+    query: str,
+    limit: int,
+    timeout_sec: int,
+) -> Dict[str, Any]:
+    """Read-only search against the official Model Context Protocol Registry API."""
+    params = {"search": query, "limit": str(min(max(limit, 1), 20))}
+    url = f"{MCP_REGISTRY_API}?{urlencode(params)}"
+    data, err = http_get_json(url, timeout_sec=min(timeout_sec, 8))
+    if err or not isinstance(data, dict):
+        return {
+            "available": False,
+            "reason": f"MCP registry unavailable ({err or 'invalid response'})",
+            "results": [],
+        }
+
+    raw_servers = data.get("servers")
+    if not isinstance(raw_servers, list):
+        return {"available": True, "results": []}
+
+    servers: List[Dict[str, str]] = []
+    seen = set()
+    for item in raw_servers:
+        if not isinstance(item, dict):
+            continue
+        srv = item.get("server") if isinstance(item.get("server"), dict) else item
+        if not isinstance(srv, dict):
+            continue
+        name = str(srv.get("name") or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        desc = " ".join(str(srv.get("description") or "").split())[:140]
+        repo_url = ""
+        repo_obj = srv.get("repository")
+        if isinstance(repo_obj, dict) and isinstance(repo_obj.get("url"), str):
+            repo_url = repo_obj["url"].strip()
+        entry: Dict[str, str] = {"name": name, "description": desc}
+        if srv.get("version"):
+            entry["version"] = str(srv["version"])
+        if repo_url:
+            entry["repository"] = repo_url
+        servers.append(entry)
+        if len(servers) >= limit:
+            break
+
+    return {"available": True, "results": servers}
+
+
 def format_table(payload: Dict[str, Any]) -> str:
     header = f"External discovery for '{payload['query']}'"
     if payload.get("effective_query"):
@@ -314,6 +555,18 @@ def format_table(payload: Dict[str, Any]) -> str:
                 f"  {repo['stars']:<7} {repo['license'][:11]:<12} {repo['pushed']:<11} "
                 f"{repo['repo'][:29]:<30} {repo['description'][:42]}"
             )
+
+    mcp_block = payload.get("mcp_registry")
+    if isinstance(mcp_block, dict):
+        lines.append("\n[3] Official MCP Registry (registry.modelcontextprotocol.io)")
+        if not mcp_block.get("available"):
+            lines.append(f"  Skipped: {mcp_block.get('reason', 'unavailable')}")
+        elif not mcp_block.get("results"):
+            lines.append("  No matching MCP servers found.")
+        else:
+            for srv in mcp_block["results"]:
+                repo_hint = f" ({srv['repository']})" if srv.get("repository") else ""
+                lines.append(f"  - {srv['name']}{repo_hint}: {srv.get('description', '')}")
 
     lines.append(
         "\nSECURITY GATE: Do NOT auto-install any external result without explicit user approval."
@@ -362,7 +615,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-github",
         action="store_true",
-        help="Skip `gh search repos` query",
+        help="Skip `gh search repos` / GitHub REST query",
+    )
+    parser.add_argument(
+        "--skip-mcp-registry",
+        action="store_true",
+        help="Skip official MCP Registry API query",
     )
     parser.add_argument(
         "--include-archived",
@@ -406,8 +664,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             sort_by=args.sort,
             include_archived=args.include_archived,
         )
+    if not args.skip_mcp_registry:
+        jobs["mcp_registry"] = lambda: search_mcp_registry(
+            effective_query,
+            limit=limit,
+            timeout_sec=args.timeout,
+        )
 
-    # Both lookups are network-bound: run them concurrently so latency is max(), not sum()
+    # All lookups are network-bound: run them concurrently so latency is max(), not sum()
     results: Dict[str, Dict[str, Any]] = {}
     if jobs:
         with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
@@ -419,6 +683,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "security_gate": "NEVER auto-install third-party code without explicit user approval.",
         "skills": results.get("skills", skipped),
         "github": results.get("github", skipped),
+        "mcp_registry": results.get("mcp_registry", skipped),
     }
     if effective_query != args.query:
         payload["effective_query"] = effective_query

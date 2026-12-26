@@ -780,7 +780,8 @@ class ReuseGuardTestSuite(unittest.TestCase):
         def fake_which(binary: str):
             return "/usr/bin/npx" if binary == "npx" else None
 
-        with mock.patch.object(search_external.shutil, "which", side_effect=fake_which):
+        with mock.patch.object(search_external.shutil, "which", side_effect=fake_which), \
+                mock.patch.object(search_external, "_find_cached_skills_binary", return_value=None):
             with mock.patch.object(
                 search_external, "run_cmd", return_value=(0, sample_stdout, "")
             ) as mocked_run:
@@ -789,6 +790,15 @@ class ReuseGuardTestSuite(unittest.TestCase):
                 self.assertIn("--no-install", called_cmd)
                 self.assertNotIn("--yes", called_cmd)
                 self.assertTrue(res["available"])
+
+            # Timeout (124) must NOT be misreported as "local 'skills' CLI is not installed"
+            with mock.patch.object(
+                search_external, "run_cmd", return_value=(124, "", "Timed out after 5s")
+            ):
+                timeout_res = search_external.search_skills_registry("guard", limit=5, timeout_sec=5)
+                self.assertFalse(timeout_res["available"])
+                self.assertIn("timed out", timeout_res["reason"])
+                self.assertNotIn("not installed", timeout_res["reason"])
 
         # #19: GitHub search must query `pushedAt` (not `updatedAt`) and omit `--sort stars` by default
         fake_gh_json = json.dumps(
@@ -1043,7 +1053,7 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         with mock.patch.object(search_external, "search_skills_registry", side_effect=slow("s")), \
                 mock.patch.object(search_external, "search_github_repos", side_effect=slow("g")), \
                 mock.patch("sys.stdout", buf):
-            code = search_external.main(["--query", "pdf"])
+            code = search_external.main(["--query", "pdf", "--skip-mcp-registry"])
         self.assertEqual(code, 0)
         payload = json.loads(buf.getvalue())
         self.assertEqual(payload["skills"]["who"], "s")
@@ -1245,6 +1255,10 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
     def test_external_query_translation_and_description_mentions(self) -> None:
         self.assertEqual(search_external.translate_query("subtítulos de youtube"), "subtitles youtube")
         self.assertEqual(search_external.translate_query("bases de datos postgres"), "database postgres")
+        self.assertEqual(
+            search_external.translate_query("herramienta para extraer texto de archivos pdf"),
+            "extract text files pdf",
+        )
         self.assertEqual(search_external.translate_query("postgres mcp"), "postgres mcp")
         stdout = (
             "acme/skills@pdf-tools\n"
@@ -1262,9 +1276,65 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         buf = io.StringIO()
         with mock.patch.object(search_external, "search_github_repos", side_effect=fake_gh), \
                 mock.patch("sys.stdout", buf):
-            search_external.main(["--query", "navegador automatizado", "--skip-skills"])
-        self.assertEqual(captured["q"], "browser automatizado")
-        self.assertEqual(json.loads(buf.getvalue())["effective_query"], "browser automatizado")
+            search_external.main(["--query", "navegador automatizado", "--skip-skills", "--skip-mcp-registry"])
+        self.assertEqual(captured["q"], "browser automation")
+        self.assertEqual(json.loads(buf.getvalue())["effective_query"], "browser automation")
+
+    # [P14] GitHub REST stdlib fallback when gh is unauthenticated/absent + MCP Registry search
+    def test_github_rest_fallback_and_mcp_registry_search(self) -> None:
+        rest_payload = {
+            "items": [
+                {
+                    "full_name": "modelcontextprotocol/servers",
+                    "stargazers_count": 5000,
+                    "license": {"spdx_id": "MIT"},
+                    "pushed_at": "2026-12-20T09:00:00Z",
+                    "html_url": "https://github.com/modelcontextprotocol/servers",
+                    "description": "Official MCP servers",
+                    "archived": False,
+                },
+                {
+                    "full_name": "old/archived-mcp",
+                    "stargazers_count": 99,
+                    "license": {"spdx_id": "NOASSERTION"},
+                    "pushed_at": "2023-01-01T00:00:00Z",
+                    "html_url": "https://github.com/old/archived-mcp",
+                    "description": "Archived",
+                    "archived": True,
+                },
+            ]
+        }
+        # Unauthenticated gh error automatically triggers urllib REST fallback
+        with mock.patch.object(search_external.shutil, "which", return_value="/usr/bin/gh"), \
+                mock.patch.object(
+                    search_external,
+                    "run_cmd",
+                    return_value=(1, "", "gh: To use GitHub CLI in automation, set the GH_TOKEN environment variable."),
+                ), \
+                mock.patch.object(search_external, "http_get_json", return_value=(rest_payload, None)):
+            gh_res = search_external.search_github_repos("mcp postgres", limit=5, timeout_sec=5)
+            self.assertTrue(gh_res["available"])
+            self.assertEqual(gh_res["via"], "github-rest-api")
+            self.assertEqual(len(gh_res["results"]), 1)
+            self.assertEqual(gh_res["results"][0]["repo"], "modelcontextprotocol/servers")
+            self.assertEqual(gh_res["results"][0]["pushed"], "2026-12-20")
+
+        mcp_payload = {
+            "servers": [
+                {
+                    "server": {
+                        "name": "io.github.acme/postgres-mcp",
+                        "description": "Postgres MCP server",
+                        "version": "1.2.0",
+                        "repository": {"url": "https://github.com/acme/postgres-mcp"},
+                    }
+                }
+            ]
+        }
+        with mock.patch.object(search_external, "http_get_json", return_value=(mcp_payload, None)):
+            mcp_res = search_external.search_mcp_registry("postgres", limit=5, timeout_sec=5)
+            self.assertTrue(mcp_res["available"])
+            self.assertEqual(mcp_res["results"][0]["name"], "io.github.acme/postgres-mcp")
 
     # [P10] Registry usage/origin passthrough, missing-path warning, touch, doctor, prune, export/import
     def test_registry_usage_passthrough_doctor_prune_touch_and_portable_sync(self) -> None:

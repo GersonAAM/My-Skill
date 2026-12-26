@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
 import unicodedata
+from urllib.parse import parse_qsl, urlsplit
 
 SCHEMA_VERSION = 1
 VALID_KINDS: Tuple[str, ...] = ("mcp", "skill", "script", "cli", "workflow")
@@ -26,12 +27,63 @@ _TAG_INVALID_RE = re.compile(r"[^a-z0-9._+-]")
 _DEDUPE_SEP_RE = re.compile(r"[\s._-]+")
 
 SECRET_PREFIX_RE = re.compile(
-    r"^(?:sk-|pk-|rk-|ghp_|gho_|ghu_|ghs_|github_pat_|xox[abprs]-|aiza|akia|asia|eyj|tok_|sec_|bearer\b)",
+    r"^(?:sk-|pk-|rk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abprs]-|"
+    r"aiza|akia|asia|eyj|tok_|sec_|whsec_|npm_|pypi-|hf_|dckr_pat_|shpat_|sg\.|bearer\b)",
     re.IGNORECASE,
 )
 _SECRET_TOKEN_SPLIT_RE = re.compile(r"[\s=:,;'\"`()<>\[\]{}]+")
 _BEARER_RE = re.compile(r"\bbearer\s+[A-Za-z0-9._~+/-]{16,}=*", re.IGNORECASE)
-_DIGIT_RE = re.compile(r"\d")
+_SLACK_WEBHOOK_RE = re.compile(
+    r"https?://hooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]{16,}",
+    re.IGNORECASE,
+)
+_DISCORD_WEBHOOK_RE = re.compile(
+    r"https?://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]{20,}",
+    re.IGNORECASE,
+)
+_EXPLICIT_TOKEN_RES: Tuple["re.Pattern[str]", ...] = (
+    re.compile(r"^gh[pousr]_[A-Za-z0-9]{16,}$"),
+    re.compile(r"^github_pat_[A-Za-z0-9_]{16,}$"),
+    re.compile(r"^glpat-[A-Za-z0-9_-]{16,}$"),
+    re.compile(r"^xox[abprs]-[A-Za-z0-9-]{12,}$"),
+    re.compile(r"^AIza[A-Za-z0-9_-]{20,}$"),
+    re.compile(r"^(?:AKIA|ASIA)[A-Z0-9]{12,}$"),
+    re.compile(r"^eyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{10,})+$"),
+    re.compile(r"^npm_[A-Za-z0-9]{20,}$"),
+    re.compile(r"^hf_[A-Za-z0-9]{20,}$"),
+    re.compile(r"^whsec_[A-Za-z0-9]{16,}$"),
+    re.compile(r"^(?:dckr_pat|shpat)_[A-Za-z0-9_-]{16,}$"),
+    re.compile(r"^SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}$"),
+)
+_MIXED_TOKEN_PREFIX_RE = re.compile(
+    r"^(?:(?:sk|pk|rk)-(?:proj-|ant-[a-z0-9]+-|live-|test-)?|pypi-|tok_|sec_)[A-Za-z0-9_-]{12,}$",
+    re.IGNORECASE,
+)
+_SECRET_ASSIGNMENT_RE = re.compile(
+    r"(?:--?(?:api[-_]?key|auth[-_]?token|access[-_]?token|client[-_]?secret|"
+    r"private[-_]?key|secret[-_]?key|password|passwd)|"
+    r"\b[A-Z0-9_]*(?:API_KEY|AUTH_TOKEN|ACCESS_TOKEN|SECRET_KEY|CLIENT_SECRET|"
+    r"PRIVATE_KEY|PASSWORD))\s*[=:]\s*['\"]?([^\s'\";,]{8,})",
+    re.IGNORECASE,
+)
+_URI_TOKEN_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+")
+_SECRET_QUERY_KEYS = frozenset(
+    {
+        "apikey",
+        "token",
+        "accesstoken",
+        "authtoken",
+        "secret",
+        "secretkey",
+        "password",
+        "passwd",
+        "clientsecret",
+        "privatekey",
+        "sessiontoken",
+        "jwt",
+    }
+)
+_DIGIT_OR_UPPER_RE = re.compile(r"[\dA-Z]")
 
 
 class RegistryCorruptError(RuntimeError):
@@ -78,21 +130,79 @@ def normalize_tags(raw_tags: str) -> List[str]:
     return sorted(tags)
 
 
+def _is_placeholder_value(val: str) -> bool:
+    stripped = val.strip().strip("'\"")
+    if not stripped:
+        return True
+    if stripped.startswith(("$", "%", "<", "{")) or stripped.endswith((">", "}", "%")):
+        return True
+    upper = stripped.upper()
+    if upper.startswith(("YOUR_", "REPLACE_", "CHANGE_ME", "CHANGEME", "EXAMPLE", "XXX", "***")):
+        return True
+    # Pure uppercase ENV_VAR_NAME reference without digits/lowercase secret entropy
+    if re.match(r"^[A-Z][A-Z0-9_]{2,}$", stripped):
+        return True
+    return False
+
+
+def _find_uri_secret(uri_candidate: str) -> Optional[str]:
+    cleaned = uri_candidate.rstrip(".,;)'\"`]>")
+    if _SLACK_WEBHOOK_RE.match(cleaned) or _DISCORD_WEBHOOK_RE.match(cleaned):
+        return cleaned
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return None
+    if not parsed.scheme or not parsed.netloc:
+        return None
+    if parsed.password and not _is_placeholder_value(parsed.password):
+        return f"{parsed.scheme}://{parsed.username or ''}:{parsed.password[:4]}...@"
+    if parsed.username and not _is_placeholder_value(parsed.username):
+        user_tok = find_token_secret(parsed.username)
+        if user_tok:
+            return user_tok
+    if parsed.query:
+        for k, v in parse_qsl(parsed.query, keep_blank_values=False):
+            norm_key = re.sub(r"[^a-z0-9]", "", k.lower())
+            if norm_key in _SECRET_QUERY_KEYS and len(v) >= 6 and not _is_placeholder_value(v):
+                return f"{k}={v}"
+            val_tok = find_token_secret(v)
+            if val_tok:
+                return val_tok
+    return None
+
+
+def find_token_secret(token: str) -> Optional[str]:
+    if len(token) < 16 or token.lower().startswith("bearer"):
+        return None
+    for pat in _EXPLICIT_TOKEN_RES:
+        if pat.match(token):
+            return token
+    if _MIXED_TOKEN_PREFIX_RE.match(token) and _DIGIT_OR_UPPER_RE.search(token[4:]):
+        return token
+    return None
+
+
 def find_secret_like(text: str) -> Optional[str]:
-    """Return the first token that looks like a credential (prefix + length + digit), else None."""
+    """Return the first substring that looks like a credential, webhook, or secret URI."""
     if not text:
         return None
     bearer = _BEARER_RE.search(text)
     if bearer:
         return bearer.group(0)
+    for uri_match in _URI_TOKEN_RE.finditer(text):
+        uri_sec = _find_uri_secret(uri_match.group(0))
+        if uri_sec:
+            return uri_sec
+    assign_match = _SECRET_ASSIGNMENT_RE.search(text)
+    if assign_match:
+        assigned_val = assign_match.group(1)
+        if not _is_placeholder_value(assigned_val):
+            return assign_match.group(0)
     for token in _SECRET_TOKEN_SPLIT_RE.split(text):
-        if (
-            len(token) >= 16
-            and SECRET_PREFIX_RE.match(token)
-            and not token.lower().startswith("bearer")
-            and _DIGIT_RE.search(token)
-        ):
-            return token
+        tok_sec = find_token_secret(token)
+        if tok_sec:
+            return tok_sec
     return None
 
 

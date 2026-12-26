@@ -40,6 +40,7 @@ from _common import (  # noqa: E402
     abs_path,
     apply_phrase_replacements,
     dedupe_key,
+    find_secret_like,
     fold_accents,
     read_registry_document,
     resolve_registry_path,
@@ -515,13 +516,22 @@ def load_registered_tools(
             name = str(entry.get("name", "")).strip()
             if not name:
                 continue
+            raw_path = str(entry.get("path", "")).strip()
+            if raw_path and find_secret_like(raw_path):
+                if re.match(r"^(?:https?|wss?|sse)://", raw_path, re.IGNORECASE):
+                    raw_path = sanitize_mcp_url(raw_path)
+                else:
+                    raw_path = "[redacted-secret-path]"
+            raw_summary = str(entry.get("summary", "")).strip()
+            if raw_summary and find_secret_like(raw_summary):
+                raw_summary = "[redacted-secret-summary]"
             raw_tags = entry.get("tags", [])
             items.append(
                 {
                     "name": name,
                     "kind": str(entry.get("kind", "script")).strip(),
-                    "path": str(entry.get("path", "")).strip(),
-                    "summary": str(entry.get("summary", "")).strip(),
+                    "path": raw_path,
+                    "summary": raw_summary,
                     "tags": sorted(
                         {
                             t.strip()

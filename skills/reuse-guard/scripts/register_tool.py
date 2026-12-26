@@ -246,6 +246,8 @@ def upsert_tool(
     slug = normalize_slug(name)
     tag_list = normalize_tags(tags)
     warnings: List[str] = []
+    if path is not None:
+        _reject_secrets("path", path)
     if summary is not None:
         _reject_secrets("summary", summary)
     if usage is not None:

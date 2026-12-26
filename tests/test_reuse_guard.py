@@ -982,18 +982,42 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         self.assertEqual(res["tool"]["usage"], "t1 --help")
         res = register_tool.upsert_tool(self.registry_file, name="t1", usage="")
         self.assertNotIn("usage", res["tool"])
+        fake_slack_hook = "https://hooks.slack" + ".com/services/" + "T000/B000/" + ("X" * 24)
+        fake_glpat = "glpat-" + "abcdefghijklmnopqrst"
+        fake_npm = "npm_" + "abcdefghijklmnopqrstuvwx"
+        fake_hf = "hf_" + "abcdefghijklmnopqrstuvwxyz"
+        fake_gapi = "AIza" + "SyA_allLettersNoDigitsAtAllXXXX"
         for field, value in (
             ("usage", "OPENAI_API_KEY=sk-proj-abc123def456ghi789 t1"),
             ("usage", "curl -H 'Authorization: Bearer abcdef0123456789abcdef'"),
             ("summary", "Uses token ghp_ABCDEFGHIJ0123456789xyz"),
+            ("summary", f"Uses digitless token {fake_gapi}"),
+            ("usage", "t1 --api-key=mysecretpassword12345"),
+            ("usage", "t1 --db postgresql://admin:SuperSecretPass123@db.internal:5432/app"),
+            ("path", "https://admin:SecretPass123@mcp.internal.io/sse?api_key=myquerysecret99"),
+            ("path", fake_slack_hook),
+            ("usage", f"NPM_TOKEN={fake_npm} t1"),
+            ("usage", f"GITLAB_TOKEN={fake_glpat} t1"),
+            ("usage", f"HF_TOKEN={fake_hf} t1"),
         ):
-            with self.assertRaises(ValueError):
+            with self.assertRaises(ValueError, msg=f"Did not reject {field}={value}"):
                 register_tool.upsert_tool(self.registry_file, name="t1", **{field: value})
-        # Ordinary prose mentioning bearer tokens is fine
+        # Clean repo URLs and env-var placeholders must still be allowed
         ok = register_tool.upsert_tool(
-            self.registry_file, name="t1", summary="Validates Bearer token auth headers"
+            self.registry_file,
+            name="t1",
+            path="https://github.com/GersonAAM/My-Skill",
+            summary="Validates Bearer token auth headers",
+            usage="OPENAI_API_KEY=$OPENAI_API_KEY t1 --api-key=${API_KEY}",
         )
         self.assertEqual(ok["status"], "ok")
+
+        # Defense-in-depth: hand-edited secret URL in tools.json is sanitized by scan_local
+        raw_reg = json.loads(self.registry_file.read_text(encoding="utf-8"))
+        raw_reg["tools"][0]["path"] = "https://user:handpass99@mcp.example.com:8443/sse?token=handtok12345"
+        self.registry_file.write_text(json.dumps(raw_reg), encoding="utf-8")
+        scanned_items = scan_local.load_registered_tools(self.registry_file)
+        self.assertEqual(scanned_items[0]["path"], "https://mcp.example.com:8443")
 
     # [O6] CI covers both the tomllib path (3.11+) and the 3.8-3.10 fallback
     def test_ci_matrix_covers_tomllib_and_fallback(self) -> None:

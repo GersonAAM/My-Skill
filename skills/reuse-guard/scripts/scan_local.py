@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sys
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import urlsplit
@@ -116,6 +117,7 @@ MCP_NOISE_TOKENS: Set[str] = {
     "deno",
     "docker",
     "endpoint",
+    "env",
     "exe",
     "js",
     "mcp",
@@ -127,6 +129,8 @@ MCP_NOISE_TOKENS: Set[str] = {
     "plugin",
     "pnpx",
     "podman",
+    "powershell",
+    "pwsh",
     "py",
     "python",
     "python3",
@@ -138,6 +142,8 @@ MCP_NOISE_TOKENS: Set[str] = {
     "uv",
     "uvx",
     "via",
+    "wsl",
+    "zsh",
 }
 
 STEM_EXCEPTIONS: Set[str] = {
@@ -152,7 +158,9 @@ STEM_EXCEPTIONS: Set[str] = {
     "docs",
     "dts",
     "gcs",
+    "his",
     "https",
+    "iris",
     "jenkins",
     "k8s",
     "keras",
@@ -164,14 +172,19 @@ STEM_EXCEPTIONS: Set[str] = {
     "nodejs",
     "nuxtjs",
     "pandas",
+    "paris",
     "plus",
+    "postgis",
     "postgres",
     "prometheus",
     "redis",
     "serverless",
     "status",
+    "this",
+    "travis",
     "tts",
     "vitejs",
+    "whois",
     "windows",
 }
 
@@ -297,7 +310,7 @@ def stem_token(token: str) -> str:
     """
     if len(token) <= 3 or token in STEM_EXCEPTIONS:
         return token
-    if token.endswith(("ss", "us", "is")):
+    if token.endswith(("ss", "us", "sis", "xis")):
         return token
     if len(token) > 5 and token.endswith("ciones"):
         return token[:-6] + "cion"
@@ -360,7 +373,7 @@ def resolve_registry_file(explicit_registry: Optional[str] = None) -> Path:
 def _read_head(path: Path, max_chars: int) -> str:
     """Read at most `max_chars` characters of a text file (empty string on error)."""
     try:
-        with path.open("r", encoding="utf-8", errors="ignore") as handle:
+        with path.open("r", encoding="utf-8-sig", errors="ignore") as handle:
             return handle.read(max_chars)
     except OSError:
         return ""
@@ -381,7 +394,7 @@ def parse_frontmatter(markdown_text: str) -> Dict[str, str]:
     block lists (`tags:` followed by `- item` lines, returned comma-joined).
     Nested mappings under a key (e.g. `metadata:`) are ignored.
     """
-    lines = markdown_text.splitlines()
+    lines = markdown_text.lstrip("\ufeff").splitlines()
     if not lines or lines[0].strip() != "---":
         return {}
     end_idx: Optional[int] = None
@@ -667,7 +680,119 @@ def _safe_image(arg: str) -> Optional[str]:
     return None
 
 
-def sanitize_mcp_command(command: str, raw_args: Any) -> Tuple[str, List[str]]:
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SHELL_META_SPLIT_RE = re.compile(r"[;&|]")
+
+
+def _safe_split_cmd_string(cmd_str: str, posix: bool = True) -> List[str]:
+    """Split a shell command string (`npx -y pkg ...`) stopping at shell metacharacters."""
+    first_segment = _SHELL_META_SPLIT_RE.split(cmd_str.strip(), 1)[0].strip()
+    if not first_segment:
+        return []
+    try:
+        tokens = shlex.split(first_segment, posix=posix)
+    except ValueError:
+        tokens = first_segment.split()
+    return [t.strip("\"'") for t in tokens if t.strip("\"'")]
+
+
+def _unwrap_command_wrapper(cmd_lower: str, args_list: List[str]) -> Optional[Tuple[str, List[str]]]:
+    """Unwrap `/usr/bin/env`, `cmd /c`, `wsl`, or `sh -c` / `powershell -Command` wrappers."""
+    if cmd_lower == "env":
+        idx = 0
+        while idx < len(args_list):
+            arg = args_list[idx].strip()
+            if not arg:
+                idx += 1
+                continue
+            if arg in ("-u", "--unset", "-C", "--chdir"):
+                idx += 2
+                continue
+            if arg in ("-S", "--split-string"):
+                if idx + 1 < len(args_list):
+                    split_tokens = _safe_split_cmd_string(args_list[idx + 1], posix=True)
+                    split_tokens.extend(args_list[idx + 2 :])
+                    return _unwrap_command_wrapper("env", split_tokens) or (
+                        (split_tokens[0], split_tokens[1:]) if split_tokens else None
+                    )
+                return None
+            if arg.startswith("--split-string="):
+                split_tokens = _safe_split_cmd_string(arg.split("=", 1)[1], posix=True)
+                split_tokens.extend(args_list[idx + 1 :])
+                return _unwrap_command_wrapper("env", split_tokens) or (
+                    (split_tokens[0], split_tokens[1:]) if split_tokens else None
+                )
+            if arg.startswith("-") or _ENV_ASSIGN_RE.match(arg):
+                idx += 1
+                continue
+            return arg, args_list[idx + 1 :]
+        return None
+
+    if cmd_lower == "cmd":
+        idx = 0
+        while idx < len(args_list):
+            arg = args_list[idx].strip()
+            low = arg.lower()
+            if low in ("/c", "/k"):
+                rest = [a for a in args_list[idx + 1 :] if a.strip()]
+                if not rest:
+                    return None
+                if len(rest) == 1 and (" " in rest[0] or "\t" in rest[0]):
+                    parts = _safe_split_cmd_string(rest[0], posix=False)
+                    return (parts[0], parts[1:]) if parts else None
+                return rest[0], rest[1:]
+            if low.startswith("/"):
+                idx += 1
+                continue
+            break
+        return None
+
+    if cmd_lower == "wsl":
+        idx = 0
+        while idx < len(args_list):
+            arg = args_list[idx].strip()
+            if arg in ("-d", "--distribution", "-u", "--user", "--cd"):
+                idx += 2
+                continue
+            if arg in ("-e", "--exec", "--"):
+                rest = args_list[idx + 1 :]
+                return (rest[0], rest[1:]) if rest else None
+            if arg.startswith("-"):
+                idx += 1
+                continue
+            return arg, args_list[idx + 1 :]
+        return None
+
+    if cmd_lower in ("sh", "bash", "zsh"):
+        for idx, raw_arg in enumerate(args_list):
+            arg = raw_arg.strip()
+            if arg in ("-c", "-lc", "-ic"):
+                if idx + 1 < len(args_list):
+                    parts = _safe_split_cmd_string(args_list[idx + 1], posix=True)
+                    return (parts[0], parts[1:]) if parts else None
+                return None
+            if not arg.startswith("-"):
+                break
+        return None
+
+    if cmd_lower in ("powershell", "pwsh"):
+        for idx, raw_arg in enumerate(args_list):
+            low = raw_arg.strip().lower()
+            if low in ("-c", "-command"):
+                if idx + 1 < len(args_list):
+                    parts = _safe_split_cmd_string(args_list[idx + 1], posix=False)
+                    return (parts[0], parts[1:]) if parts else None
+                return None
+        return None
+
+    return None
+
+
+def sanitize_mcp_command(
+    command: str,
+    raw_args: Any,
+    _depth: int = 0,
+) -> Tuple[str, List[str]]:
     """Allowlist-only command summary; never echoes arbitrary positional arguments or secrets."""
     raw_cmd = command.strip()
     if not raw_cmd:
@@ -680,6 +805,13 @@ def sanitize_mcp_command(command: str, raw_args: Any) -> Tuple[str, List[str]]:
             cmd_lower = cmd_lower[: -len(suffix)]
             break
     args_list = [a for a in raw_args if isinstance(a, str)] if isinstance(raw_args, list) else []
+
+    if _depth < 2:
+        unwrapped = _unwrap_command_wrapper(cmd_lower, args_list)
+        if unwrapped is not None:
+            return sanitize_mcp_command(unwrapped[0], unwrapped[1], _depth=_depth + 1)
+
+    display_bin = cmd_lower if cmd_bin.lower().endswith(WINDOWS_EXE_SUFFIXES) else cmd_bin
 
     if cmd_lower in CONTAINER_RUNTIMES:
         mode, value_flags = "container", CONTAINER_FLAGS_WITH_VALUE
@@ -728,9 +860,9 @@ def sanitize_mcp_command(command: str, raw_args: Any) -> Tuple[str, List[str]]:
         # Stop at the first positional argument; never inspect trailing args
         break
 
-    label = f"{cmd_bin} {safe_ident}".strip() if safe_ident else cmd_bin
+    label = f"{display_bin} {safe_ident}".strip() if safe_ident else display_bin
     semantic_tokens: List[str] = []
-    for source in (cmd_bin if not mode else "", safe_ident or ""):
+    for source in (display_bin if not mode else "", safe_ident or ""):
         for tok in tokenize(source):
             if tok not in MCP_NOISE_TOKENS and not SECRET_PREFIX_RE.match(tok):
                 semantic_tokens.append(tok)
@@ -841,9 +973,9 @@ def _strip_jsonc(raw: str) -> str:
 
 
 def _read_json(path: Path, lenient: bool = True) -> Any:
-    """Parse a JSON file (JSONC tolerated when `lenient`); return None on any failure."""
+    """Parse a JSON file (UTF-8 BOM and JSONC tolerated when `lenient`); return None on failure."""
     try:
-        raw = path.read_text(encoding="utf-8", errors="ignore")
+        raw = path.read_text(encoding="utf-8-sig", errors="ignore")
     except OSError:
         return None
     try:
@@ -1039,7 +1171,7 @@ def extract_mcp_entries_from_toml(toml_path: Path, source_label: str) -> List[Di
     if not toml_path.is_file():
         return []
     try:
-        raw = toml_path.read_text(encoding="utf-8", errors="ignore")
+        raw = toml_path.read_text(encoding="utf-8-sig", errors="ignore")
     except OSError:
         return []
 
@@ -1637,7 +1769,7 @@ def _collect_custom_json(target: Path, project_dir: Optional[Path]) -> List[Dict
     """Parse a custom .json path once and route it as tools.json or as an MCP config."""
     is_registry_name = target.name == "tools.json"
     try:
-        raw = target.read_text(encoding="utf-8", errors="ignore")
+        raw = target.read_text(encoding="utf-8-sig", errors="ignore")
         data = json.loads(raw)
     except (OSError, json.JSONDecodeError) as exc:
         if is_registry_name:

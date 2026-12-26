@@ -1467,6 +1467,94 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         self.assertIn("cell", mcps["dak-notebook"]["tags"])
         self.assertEqual(mcps["legacy-remote"]["summary"], "Remote MCP (https://mcp.example.com)")
 
+    # [P12] Command wrappers (cmd /c, env, wsl, sh -c, powershell), UTF-8 BOM, and -is acronym plurals
+    def test_command_wrappers_utf8_bom_and_acronym_is_plurals(self) -> None:
+        wrapper_cases = [
+            (
+                "/usr/bin/env",
+                ["PGPASSWORD=supersecret", "npx", "-y", "@modelcontextprotocol/server-postgres", "postgresql://u:p@h/db"],
+                "@modelcontextprotocol/server-postgres",
+                "postgres",
+            ),
+            (
+                "env",
+                ["-S", "uvx --from mcp-server-git git-mcp --token=sec999"],
+                "mcp-server-git",
+                "git",
+            ),
+            (
+                "cmd",
+                ["/c", "npx", "-y", "@modelcontextprotocol/server-memory", "pos_secret_123"],
+                "@modelcontextprotocol/server-memory",
+                "memory",
+            ),
+            (
+                "C:\\Windows\\System32\\cmd.exe",
+                ["/d", "/s", "/c", "uvx mcp-server-fetch --key=sec123"],
+                "mcp-server-fetch",
+                "fetch",
+            ),
+            (
+                "wsl.exe",
+                ["-d", "Ubuntu", "--", "npx", "-y", "slack-mcp-tool", "tok_sec_123"],
+                "slack-mcp-tool",
+                "slack",
+            ),
+            (
+                "/bin/bash",
+                ["-lc", "npx -y @acme/stripe-mcp sk_test_secret && echo done"],
+                "@acme/stripe-mcp",
+                "stripe",
+            ),
+            (
+                "powershell.exe",
+                ["-Command", "npx -y @acme/jira-mcp secret_token"],
+                "@acme/jira-mcp",
+                "jira",
+            ),
+        ]
+        for cmd, args, expected_ident, expected_tok in wrapper_cases:
+            summary, tokens = scan_local.sanitize_mcp_command(cmd, args)
+            self.assertIn(expected_ident, summary, (cmd, args, summary))
+            self.assertIn(expected_tok, tokens, (cmd, args, tokens))
+            for forbidden in ("supersecret", "sec999", "pos_secret_123", "sec123", "tok_sec_123", "sk_test_secret", "secret_token"):
+                self.assertNotIn(forbidden, summary)
+                self.assertNotIn(forbidden, tokens)
+
+        # UTF-8 BOM in SKILL.md, .mcp.json, and tools.json
+        bom_skill_dir = self.base / "bom-skills" / "win-skill"
+        bom_skill_dir.mkdir(parents=True)
+        (bom_skill_dir / "SKILL.md").write_bytes(
+            b"\xef\xbb\xbf---\nname: win-bom-skill\ndescription: Created on Windows\ntags: [apis, clis]\n---\n"
+        )
+        found_skills = scan_local.discover_skills_in_dir(self.base / "bom-skills", "user-skill")
+        self.assertEqual(found_skills[0]["name"], "win-bom-skill")
+
+        bom_mcp = self.base / "bom_mcp.json"
+        bom_mcp.write_bytes(
+            b'\xef\xbb\xbf{"mcpServers": {"bom-pg": {"command": "cmd.exe", "args": ["/c", "npx", "-y", "pg-mcp"]}}}'
+        )
+        found_mcp = scan_local.extract_mcp_entries_from_file(bom_mcp, "project-mcp")
+        self.assertEqual(found_mcp[0]["name"], "bom-pg")
+        self.assertEqual(found_mcp[0]["summary"], "MCP server (npx pg-mcp)")
+
+        bom_reg = self.base / "bom_tools.json"
+        bom_reg.write_bytes(
+            b'\xef\xbb\xbf{"schema_version": 1, "tools": [{"name": "api-helper", "kind": "cli", "path": "gh:a/b", "summary": "REST API CLI", "tags": ["api", "cli"]}]}'
+        )
+        reg_items = scan_local.load_registered_tools(bom_reg)
+        self.assertEqual(reg_items[0]["name"], "api-helper")
+
+        # Acronym plurals ending in -is (`apis` -> `api`, `clis` -> `cli`, `uris` -> `uri`, `wikis` -> `wiki`)
+        for sing, plur in (("api", "apis"), ("cli", "clis"), ("uri", "uris"), ("wiki", "wikis")):
+            self.assertEqual(scan_local.stem_token(sing), scan_local.stem_token(plur))
+        for keep in ("analysis", "basis", "thesis", "crisis", "axis", "redis", "postgis"):
+            self.assertEqual(scan_local.stem_token(keep), keep)
+        self.assertGreaterEqual(
+            scan_local.score_tool(["apis"], reg_items[0]),
+            0.90,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

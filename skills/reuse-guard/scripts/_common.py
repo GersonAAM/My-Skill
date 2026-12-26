@@ -304,7 +304,7 @@ def read_registry_document(registry_path: Path) -> Optional[Dict[str, Any]]:
             f"Registry path '{registry_path}' exists but is not a regular file."
         )
     try:
-        raw = registry_path.read_text(encoding="utf-8")
+        raw = registry_path.read_text(encoding="utf-8-sig")
     except OSError as exc:
         raise RegistryCorruptError(
             f"Corrupt or unreadable registry at '{registry_path}': {exc}"

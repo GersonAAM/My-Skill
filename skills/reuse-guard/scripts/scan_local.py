@@ -737,20 +737,34 @@ def sanitize_mcp_command(command: str, raw_args: Any) -> Tuple[str, List[str]]:
     return f"MCP server ({label})", semantic_tokens
 
 
+def _is_mcp_server_disabled(srv_cfg: Any) -> bool:
+    if not isinstance(srv_cfg, dict):
+        return False
+    if srv_cfg.get("disabled") is True:
+        return True
+    if srv_cfg.get("enabled") is False:
+        return True
+    return False
+
+
 def _build_mcp_entry(
     srv_name: str,
     srv_cfg: Any,
     config_path: Path,
     source_label: str,
+    plugin_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     cmd_hint = ""
     extra_tokens: List[str] = []
     if isinstance(srv_cfg, dict):
-        if isinstance(srv_cfg.get("url"), str) and srv_cfg["url"].strip():
-            safe_origin = sanitize_mcp_url(srv_cfg["url"])
-            cmd_hint = f"Remote MCP ({safe_origin})"
-        elif isinstance(srv_cfg.get("httpUrl"), str) and srv_cfg["httpUrl"].strip():
-            safe_origin = sanitize_mcp_url(srv_cfg["httpUrl"])
+        remote_url = ""
+        for url_key in ("url", "httpUrl", "serverUrl"):
+            val = srv_cfg.get(url_key)
+            if isinstance(val, str) and val.strip():
+                remote_url = val.strip()
+                break
+        if remote_url:
+            safe_origin = sanitize_mcp_url(remote_url)
             cmd_hint = f"Remote MCP ({safe_origin})"
         elif isinstance(srv_cfg.get("command"), str) and srv_cfg["command"].strip():
             cmd_hint, extra_tokens = sanitize_mcp_command(
@@ -772,7 +786,7 @@ def _build_mcp_entry(
         }
     )
     summary = cmd_hint or f"Configured MCP server in {config_path.name}"
-    return {
+    entry: Dict[str, Any] = {
         "name": srv_name,
         "kind": "mcp",
         "path": str(config_path.resolve()) if config_path.exists() else str(config_path),
@@ -780,6 +794,9 @@ def _build_mcp_entry(
         "tags": clean_tags,
         "source": source_label,
     }
+    if plugin_name:
+        entry["plugin_name"] = plugin_name
+    return entry
 
 
 def _is_same_or_subpath(child: Path, parent: Path) -> bool:
@@ -845,6 +862,7 @@ def extract_mcp_entries_from_data(
     config_path: Path,
     source_label: str,
     project_dir: Optional[Path] = None,
+    plugin_name: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Extract MCP server metadata from an already parsed config document."""
     if not isinstance(data, dict):
@@ -875,11 +893,18 @@ def extract_mcp_entries_from_data(
         matching_proj_maps.sort(key=lambda item: -item[0])
         for _, mcp_map in matching_proj_maps:
             for srv_name, srv_cfg in mcp_map.items():
-                if not isinstance(srv_name, str) or not srv_name.strip() or srv_name in seen_local:
+                if not isinstance(srv_name, str) or not srv_name.strip():
                     continue
-                seen_local.add(srv_name)
+                clean_srv = srv_name.strip()
+                if clean_srv in seen_local:
+                    continue
+                seen_local.add(clean_srv)
+                if _is_mcp_server_disabled(srv_cfg):
+                    continue
                 discovered.append(
-                    _build_mcp_entry(srv_name.strip(), srv_cfg, config_path, "project-mcp")
+                    _build_mcp_entry(
+                        clean_srv, srv_cfg, config_path, "project-mcp", plugin_name=plugin_name
+                    )
                 )
 
     # 2. Top-level global/file MCP server maps (Zed uses `context_servers`)
@@ -888,11 +913,18 @@ def extract_mcp_entries_from_data(
         if not isinstance(candidate, dict):
             continue
         for srv_name, srv_cfg in candidate.items():
-            if not isinstance(srv_name, str) or not srv_name.strip() or srv_name in seen_local:
+            if not isinstance(srv_name, str) or not srv_name.strip():
                 continue
-            seen_local.add(srv_name)
+            clean_srv = srv_name.strip()
+            if clean_srv in seen_local:
+                continue
+            seen_local.add(clean_srv)
+            if _is_mcp_server_disabled(srv_cfg):
+                continue
             discovered.append(
-                _build_mcp_entry(srv_name.strip(), srv_cfg, config_path, source_label)
+                _build_mcp_entry(
+                    clean_srv, srv_cfg, config_path, source_label, plugin_name=plugin_name
+                )
             )
 
     return discovered
@@ -902,12 +934,17 @@ def extract_mcp_entries_from_file(
     config_path: Path,
     source_label: str,
     project_dir: Optional[Path] = None,
+    plugin_name: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Extract MCP server metadata safely without leaking secrets or cross-project servers."""
     if not config_path.is_file():
         return []
     return extract_mcp_entries_from_data(
-        _read_json(config_path), config_path, source_label, project_dir=project_dir
+        _read_json(config_path),
+        config_path,
+        source_label,
+        project_dir=project_dir,
+        plugin_name=plugin_name,
     )
 
 
@@ -981,9 +1018,11 @@ def _parse_toml_mcp_fallback(raw_toml: str) -> Dict[str, Dict[str, Any]]:
         if current_srv is None or "=" not in line:
             continue
         key, val = [part.strip() for part in line.split("=", 1)]
-        if key in ("command", "url", "httpUrl"):
+        if key in ("command", "url", "httpUrl", "serverUrl"):
             if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
                 servers[current_srv][key] = val[1:-1]
+        elif key in ("enabled", "disabled") and val.lower() in ("true", "false"):
+            servers[current_srv][key] = val.lower() == "true"
         elif key == "args" and val.startswith("["):
             if _toml_bracket_depth(val) > 0:
                 pending_args = val
@@ -1021,6 +1060,8 @@ def extract_mcp_entries_from_toml(toml_path: Path, source_label: str) -> List[Di
     discovered: List[Dict[str, Any]] = []
     for srv_name, srv_cfg in server_map.items():
         if not isinstance(srv_name, str) or not srv_name.strip():
+            continue
+        if _is_mcp_server_disabled(srv_cfg):
             continue
         discovered.append(_build_mcp_entry(srv_name.strip(), srv_cfg, toml_path, source_label))
     return discovered
@@ -1168,6 +1209,38 @@ def _load_claude_enabled_plugins(
     return merged
 
 
+def _load_agy_plugin_overrides(
+    home_dir: Optional[Path],
+    project_dir: Optional[Path],
+) -> Dict[str, bool]:
+    """Load Antigravity/Gemini `config.json` plugin enable/disable overrides keyed by dir name."""
+    merged: Dict[str, bool] = {}
+    candidates: List[Path] = []
+    if home_dir is not None:
+        candidates.append(home_dir / ".gemini" / "config" / "config.json")
+        candidates.append(home_dir / ".gemini" / "antigravity" / "config.json")
+        candidates.append(home_dir / ".gemini" / "antigravity-cli" / "config.json")
+    if project_dir is not None:
+        candidates.append(project_dir / ".agents" / "config.json")
+
+    for cfg_file in candidates:
+        if not cfg_file.is_file():
+            continue
+        data = _read_json(cfg_file)
+        if not isinstance(data, dict):
+            continue
+        plugins_obj = data.get("plugins")
+        if isinstance(plugins_obj, dict):
+            for plug_dir_name, entry in plugins_obj.items():
+                if not isinstance(plug_dir_name, str):
+                    continue
+                if isinstance(entry, bool):
+                    merged[plug_dir_name] = entry
+                elif isinstance(entry, dict) and isinstance(entry.get("enabled"), bool):
+                    merged[plug_dir_name] = entry["enabled"]
+    return merged
+
+
 def discover_plugin_ecosystem(
     plugins_root: Path,
     skill_label: str = "user-plugin-skill",
@@ -1175,16 +1248,23 @@ def discover_plugin_ecosystem(
     max_depth: int = 8,
     home_dir: Optional[Path] = None,
     project_dir: Optional[Path] = None,
+    known_plugin_names: Optional[Set[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Discover skills and MCP servers from installed plugins ONLY (never uninstalled marketplace catalogs)."""
     if not plugins_root.is_dir():
         return []
 
+    agy_overrides = _load_agy_plugin_overrides(home_dir, project_dir)
     results: List[Dict[str, Any]] = []
     visited_dirs: Set[Path] = set()
     seen_mcp_files: Set[Path] = set()
 
-    def scan_plugin_root(plug_dir: Path, depth: int, resolved: Optional[Path] = None) -> None:
+    def scan_plugin_root(
+        plug_dir: Path,
+        depth: int,
+        resolved: Optional[Path] = None,
+        owner_plugin: Optional[str] = None,
+    ) -> None:
         if depth > max_depth:
             return
         if resolved is None:
@@ -1198,6 +1278,34 @@ def discover_plugin_ecosystem(
             return
         visited_dirs.add(resolved)
 
+        # Parse plugin manifests first so we can check `"disabled": true` and identify plugin root
+        parsed_manifests: Dict[Path, Any] = {}
+        is_plugin_manifest_root = False
+        manifest_disabled = False
+        for manifest_rel in PLUGIN_MANIFEST_RELS:
+            manifest = plug_dir / manifest_rel
+            if not manifest.is_file():
+                continue
+            is_plugin_manifest_root = True
+            m_data = _read_json(manifest)
+            parsed_manifests[manifest] = m_data if m_data is not None else {}
+            if isinstance(m_data, dict) and m_data.get("disabled") is True:
+                manifest_disabled = True
+
+        active_owner = owner_plugin
+        if depth == 1 and resolved.parent == plugins_root.resolve():
+            active_owner = plug_dir.name
+        elif is_plugin_manifest_root and not active_owner:
+            active_owner = plug_dir.name
+
+        if active_owner and known_plugin_names is not None and (is_plugin_manifest_root or depth == 1):
+            known_plugin_names.add(active_owner)
+
+        if active_owner:
+            override = agy_overrides.get(active_owner)
+            if override is False or (override is None and manifest_disabled):
+                return
+
         # Check MCP config files inside this directory
         for mcp_name in (".mcp.json", "mcp.json", "mcp_config.json"):
             mcp_candidate = plug_dir / mcp_name
@@ -1205,22 +1313,27 @@ def discover_plugin_ecosystem(
                 mcp_resolved = mcp_candidate.resolve()
                 if mcp_resolved not in seen_mcp_files:
                     seen_mcp_files.add(mcp_resolved)
-                    results.extend(extract_mcp_entries_from_file(mcp_candidate, mcp_label))
+                    results.extend(
+                        extract_mcp_entries_from_file(
+                            mcp_candidate, mcp_label, plugin_name=active_owner
+                        )
+                    )
 
         # Inline or path-referenced mcpServers inside plugin.json / .claude-plugin/plugin.json.
-        # Each manifest is parsed exactly once and reused for skill-dir resolution.
-        parsed_manifests: Dict[Path, Any] = {}
         for manifest_rel in PLUGIN_MANIFEST_RELS:
             manifest = plug_dir / manifest_rel
-            if not manifest.is_file():
+            if manifest not in parsed_manifests:
                 continue
-            m_data = _read_json(manifest)
-            parsed_manifests[manifest] = m_data if m_data is not None else {}
+            m_data = parsed_manifests[manifest]
             m_resolved = manifest.resolve()
             if m_resolved in seen_mcp_files:
                 continue
             seen_mcp_files.add(m_resolved)
-            results.extend(extract_mcp_entries_from_data(m_data, manifest, mcp_label))
+            results.extend(
+                extract_mcp_entries_from_data(
+                    m_data, manifest, mcp_label, plugin_name=active_owner
+                )
+            )
             if not isinstance(m_data, dict):
                 continue
             mcp_ref = m_data.get("mcpServers")
@@ -1234,7 +1347,11 @@ def discover_plugin_ecosystem(
                     target_mcp = (plug_dir / rel_mcp.strip()).resolve()
                     if target_mcp.is_file() and target_mcp not in seen_mcp_files:
                         seen_mcp_files.add(target_mcp)
-                        results.extend(extract_mcp_entries_from_file(target_mcp, mcp_label))
+                        results.extend(
+                            extract_mcp_entries_from_file(
+                                target_mcp, mcp_label, plugin_name=active_owner
+                            )
+                        )
 
         # Check SKILL.md
         skill_file = plug_dir / "SKILL.md"
@@ -1258,7 +1375,7 @@ def discover_plugin_ecosystem(
                 child_resolved = child.resolve() if is_link else resolved / name
             except OSError:
                 continue
-            scan_plugin_root(child, depth + 1, child_resolved)
+            scan_plugin_root(child, depth + 1, child_resolved, active_owner)
 
     # If installed_plugins.json exists (Claude Code), scan EXCLUSIVELY its active installPaths.
     # Do NOT fall through to walking plugins_root (which would expose uninstalled marketplaces/ or old cache/).
@@ -1884,9 +2001,65 @@ def _registry_error_exit(exc: RegistryCorruptError, output_format: str) -> int:
     return 2
 
 
+def reconcile_mcp_schema_entries(
+    schema_entries: Sequence[Dict[str, Any]],
+    configured_entries: Sequence[Dict[str, Any]],
+    known_plugin_names: Set[str],
+) -> List[Dict[str, Any]]:
+    """Filter stale plugin MCP schema caches and normalize `<plugin>_<server>` names for merging.
+
+    Antigravity caches MCP tool schemas under `mcp/<plugin>_<server>/` and retains those folders
+    even after a plugin removes or disables servers from `mcp_config.json`. When `<plugin>` is a
+    known installed plugin directory, we keep `<plugin>_<server>` ONLY if `<server>` is currently
+    configured in that plugin, and normalize its name to `<server>` so it merges cleanly with the
+    plugin's MCP config entry instead of duplicating it.
+    """
+    if not schema_entries or not known_plugin_names:
+        return list(schema_entries)
+
+    active_by_plugin: Dict[str, Dict[str, str]] = {p: {} for p in known_plugin_names}
+    for entry in configured_entries:
+        if entry.get("kind") != "mcp":
+            continue
+        plug = entry.get("plugin_name")
+        srv_name = str(entry.get("name", "")).strip()
+        if isinstance(plug, str) and plug in active_by_plugin and srv_name:
+            active_by_plugin[plug][dedupe_key(srv_name)] = srv_name
+
+    # Match longest plugin names first so `foo-bar` wins over `foo`
+    ordered_plugins = sorted(known_plugin_names, key=len, reverse=True)
+    reconciled: List[Dict[str, Any]] = []
+
+    for item in schema_entries:
+        raw_name = str(item.get("name", "")).strip()
+        matched_plugin: Optional[str] = None
+        remainder = ""
+        for plug in ordered_plugins:
+            prefix = plug + "_"
+            if raw_name.startswith(prefix) and len(raw_name) > len(prefix):
+                matched_plugin = plug
+                remainder = raw_name[len(prefix):]
+                break
+
+        if matched_plugin is None:
+            reconciled.append(item)
+            continue
+
+        canonical = active_by_plugin.get(matched_plugin, {}).get(dedupe_key(remainder))
+        if not canonical:
+            # Stale cached schema from a server no longer enabled in this plugin
+            continue
+        normalized = dict(item)
+        normalized["name"] = canonical
+        reconciled.append(normalized)
+
+    return reconciled
+
+
 def scan_default_targets(project_dir: Path, home_dir: Path) -> List[Dict[str, Any]]:
     """Run every default discovery target once (deduplicated by resolved path)."""
     targets = default_discovery_targets(project_dir, home_dir)
+    known_plugin_names: Set[str] = set()
     handlers: Dict[str, Callable[[Path, str], List[Dict[str, Any]]]] = {
         "mcp_json": lambda path, label: extract_mcp_entries_from_file(
             path, label, project_dir=project_dir
@@ -1899,12 +2072,13 @@ def scan_default_targets(project_dir: Path, home_dir: Path) -> List[Dict[str, An
             mcp_label="plugin-mcp",
             home_dir=home_dir,
             project_dir=project_dir,
+            known_plugin_names=known_plugin_names,
         ),
-        "mcp_schemas": discover_mcp_schema_dirs,
     }
     entries: List[Dict[str, Any]] = []
     seen_paths: Set[Path] = set()
-    for group, handler in handlers.items():
+    for group in ("mcp_json", "mcp_toml", "skills", "plugins"):
+        handler = handlers[group]
         for target_path, label in targets[group]:
             if not target_path.exists():
                 continue
@@ -1913,6 +2087,18 @@ def scan_default_targets(project_dir: Path, home_dir: Path) -> List[Dict[str, An
                 continue
             seen_paths.add(resolved)
             entries.extend(handler(target_path, label))
+
+    schema_entries: List[Dict[str, Any]] = []
+    for target_path, label in targets["mcp_schemas"]:
+        if not target_path.exists():
+            continue
+        resolved = target_path.resolve()
+        if resolved in seen_paths:
+            continue
+        seen_paths.add(resolved)
+        schema_entries.extend(discover_mcp_schema_dirs(target_path, label))
+
+    entries.extend(reconcile_mcp_schema_entries(schema_entries, entries, known_plugin_names))
     return entries
 
 

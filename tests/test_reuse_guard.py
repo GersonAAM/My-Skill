@@ -1354,6 +1354,119 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
             (second_reg.parent / "tools" / "yt-transcript").resolve(),
         )
 
+    # [P11] Disabled MCP servers, disabled plugins, and stale plugin MCP schema caches are excluded
+    def test_disabled_mcps_and_stale_plugin_schema_caches_filtered_and_merged(self) -> None:
+        fake_home = self.base / "home"
+        proj = self.base / "proj"
+        proj.mkdir(parents=True)
+
+        # 1. JSON & TOML MCP configs with disabled/enabled=false servers + project-level disablement
+        (fake_home / ".claude.json").parent.mkdir(parents=True, exist_ok=True)
+        (fake_home / ".claude.json").write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "active-global": {"command": "npx", "args": ["global-mcp"]},
+                        "disabled-global": {
+                            "command": "npx",
+                            "args": ["off-mcp"],
+                            "disabled": True,
+                        },
+                        "muted-in-proj": {"command": "npx", "args": ["muted-mcp"]},
+                        "legacy-remote": {"serverUrl": "https://mcp.example.com/mcp?secret=xyz"},
+                    },
+                    "projects": {
+                        str(proj): {
+                            "mcpServers": {
+                                "muted-in-proj": {
+                                    "command": "npx",
+                                    "args": ["muted-mcp"],
+                                    "enabled": False,
+                                }
+                            }
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        codex_toml = fake_home / ".codex" / "config.toml"
+        codex_toml.parent.mkdir(parents=True)
+        codex_toml.write_text(
+            "[mcp_servers.active_toml]\n"
+            'command = "uvx"\n'
+            'args = ["active-toml-mcp"]\n'
+            "[mcp_servers.off_toml]\n"
+            'command = "uvx"\n'
+            'args = ["off-toml-mcp"]\n'
+            "enabled = false\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            [e["name"] for e in scan_local.extract_mcp_entries_from_toml(codex_toml, "user-mcp")],
+            ["active_toml"],
+        )
+        fallback_toml = scan_local._parse_toml_mcp_fallback(codex_toml.read_text(encoding="utf-8"))
+        self.assertIs(fallback_toml["off_toml"]["enabled"], False)
+
+        # 2. Plugin with 1 active MCP (`dak-notebook`), 1 disabled plugin (`off-plugin`),
+        #    and stale schema dirs (`data-kit_dak-bigquery`, `off-plugin_srv`) + standalone `blender`
+        plug_dir = fake_home / ".gemini" / "config" / "plugins" / "data-kit"
+        plug_dir.mkdir(parents=True)
+        (plug_dir / "plugin.json").write_text(json.dumps({"name": "data-kit"}), encoding="utf-8")
+        (plug_dir / "mcp_config.json").write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "dak-notebook": {"command": "node", "args": ["notebook-mcp.js"]},
+                        "dak-disabled": {
+                            "command": "node",
+                            "args": ["disabled.js"],
+                            "disabled": True,
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        off_plug = fake_home / ".gemini" / "config" / "plugins" / "off-plugin"
+        off_plug.mkdir(parents=True)
+        (off_plug / "plugin.json").write_text(
+            json.dumps({"name": "off-plugin", "disabled": True}), encoding="utf-8"
+        )
+        (off_plug / "mcp_config.json").write_text(
+            json.dumps({"mcpServers": {"srv": {"command": "node", "args": ["srv.js"]}}}),
+            encoding="utf-8",
+        )
+
+        mcp_cache = fake_home / ".gemini" / "antigravity-cli" / "mcp"
+        for dname, tools in (
+            ("blender", ["execute_blender_code"]),
+            ("data-kit_dak-notebook", ["create_notebook", "read_cell"]),
+            ("data-kit_dak-bigquery", ["execute_sql"]),
+            ("data-kit_dak-disabled", ["old_tool"]),
+            ("off-plugin_srv", ["secret_tool"]),
+        ):
+            sdir = mcp_cache / dname
+            sdir.mkdir(parents=True)
+            for t in tools:
+                (sdir / f"{t}.json").write_text("{}", encoding="utf-8")
+
+        raw = scan_local.scan_default_targets(proj, fake_home)
+        catalog = scan_local.deduplicate_tools(raw)
+        mcps = {item["name"]: item for item in catalog if item["kind"] == "mcp"}
+
+        self.assertEqual(
+            set(mcps.keys()),
+            {"active-global", "legacy-remote", "active_toml", "blender", "dak-notebook"},
+        )
+        # Active plugin schema tags merged into dak-notebook without duplicating data-kit_dak-notebook
+        self.assertIn("notebook", mcps["dak-notebook"]["tags"])
+        self.assertIn("cell", mcps["dak-notebook"]["tags"])
+        self.assertEqual(mcps["legacy-remote"]["summary"], "Remote MCP (https://mcp.example.com)")
+
 
 if __name__ == "__main__":
     unittest.main()

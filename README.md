@@ -144,8 +144,11 @@ My-Skill/
 │       │   ├── registry-schema.md         # JSON schema v1, locking, doctor/prune & portable sync
 │       │   └── decision-matrix.md         # Functional fit rubric & Security Gate checklist
 │       └── scripts/
-│           ├── _common.py                 # Shared slug/tag/portable-path/secret/EN-ES helpers
-│           ├── scan_local.py              # Cross-OS read-only local registry/MCP/skill scanner
+│           ├── _common.py                 # Shared slug/tag/HTTP/secret/EN-ES helpers
+│           ├── _discovery.py              # Cross-OS registry, MCP, skill & plugin discovery
+│           ├── _sanitize.py               # Allowlist URL & MCP command wrapper sanitization
+│           ├── _scoring.py                # Bilingual stemming, noise filtering & fuzzy scoring
+│           ├── scan_local.py              # Local Phase 1 scanner CLI entrypoint
 │           ├── search_external.py         # Concurrent `skills`, GitHub (gh + REST) & MCP Registry search
 │           ├── inspect_candidate.py       # Read-only static auditor for license, deps & install hooks
 │           ├── register_tool.py           # Locked atomic upsert/touch/doctor/prune/export/import

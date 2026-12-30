@@ -2608,6 +2608,15 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         self.assertEqual(res["matches"][0]["name"], "folder-sync")
         self.assertGreaterEqual(res["matches"][0]["score"], 0.85)
 
+    def test_scan_local_split_into_discovery_sanitize_and_scoring_modules(self) -> None:
+        for mod_file in ("_discovery.py", "_sanitize.py", "_scoring.py", "scan_local.py"):
+            self.assertTrue((SCRIPTS_DIR / mod_file).is_file(), mod_file)
+        scan_lines = (SCRIPTS_DIR / "scan_local.py").read_text(encoding="utf-8").splitlines()
+        self.assertLess(len(scan_lines), 400)
+        self.assertIs(scan_local.score_tool, sys.modules["_scoring"].score_tool)
+        self.assertIs(scan_local.sanitize_mcp_command, sys.modules["_sanitize"].sanitize_mcp_command)
+        self.assertIs(scan_local.discover_skills_in_dir, sys.modules["_discovery"].discover_skills_in_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

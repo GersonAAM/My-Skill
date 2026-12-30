@@ -2617,6 +2617,16 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         self.assertIs(scan_local.sanitize_mcp_command, sys.modules["_sanitize"].sanitize_mcp_command)
         self.assertIs(scan_local.discover_skills_in_dir, sys.modules["_discovery"].discover_skills_in_dir)
 
+    def test_single_version_constant_matches_plugin_manifests(self) -> None:
+        common = sys.modules["_common"]
+        agy_manifest = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
+        claude_manifest = json.loads(
+            (REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(agy_manifest["version"], common.VERSION)
+        self.assertEqual(claude_manifest["version"], common.VERSION)
+        self.assertIn(f"reuse-guard/{common.VERSION}", common.HTTP_USER_AGENT)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,8 +17,9 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlsplit
 from urllib.request import Request, urlopen
 
+VERSION = "1.1.0"
 SCHEMA_VERSION = 1
-HTTP_USER_AGENT = "reuse-guard/1.1 (stdlib-only; +https://github.com/GersonAAM/My-Skill)"
+HTTP_USER_AGENT = f"reuse-guard/{VERSION} (stdlib-only; +https://github.com/GersonAAM/My-Skill)"
 PIPE_TO_SHELL_RE = re.compile(
     r"\b(?:curl|wget)\b[^\n|]{0,160}\|\s*(?:sudo\s+(?:-[A-Za-z]+\s+)*)?(?:(?:ba|z|da|k|a)?sh|python3?|node|perl|ruby)\b|"
     r"\b(?:ba|z)?sh\s+<\(\s*(?:curl|wget)\b|"

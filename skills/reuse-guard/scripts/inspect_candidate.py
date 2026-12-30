@@ -120,9 +120,115 @@ IGNORED_SCRIPT_SUFFIXES = (
 )
 MAX_SKILL_SCRIPTS = 20
 SETUP_PY_EXEC_RE = re.compile(
-    r"\b(?:urllib\.request|urlopen|requests\.(?:get|post)|subprocess\.(?:Popen|run|call|check_output)|"
-    r"os\.system|socket\.connect|base64\.b64decode)\b"
+    r"\b(?:urllib\.request|urlopen|urlretrieve|requests\.(?:get|post|request)|"
+    r"httpx\.(?:get|post)|subprocess\.(?:Popen|run|call|check_call|check_output)|"
+    r"from\s+subprocess\s+import|from\s+os\s+import\s+(?:[^#\n]*\b)?(?:system|popen)\b|"
+    r"os\.(?:system|popen)|socket\.connect|base64\.b64decode|\bexec\s*\(|\beval\s*\()\b"
 )
+_SETUP_DANGEROUS_TARGETS: Set[str] = {
+    "subprocess.Popen",
+    "subprocess.run",
+    "subprocess.call",
+    "subprocess.check_call",
+    "subprocess.check_output",
+    "subprocess.getoutput",
+    "subprocess.getstatusoutput",
+    "os.system",
+    "os.popen",
+    "os.execl",
+    "os.execle",
+    "os.execlp",
+    "os.execv",
+    "os.execve",
+    "os.execvp",
+    "os.spawnl",
+    "os.spawnv",
+    "os.spawnve",
+    "os.spawnvp",
+    "urllib.request.urlopen",
+    "urllib.request.urlretrieve",
+    "urllib.request.Request",
+    "requests.get",
+    "requests.post",
+    "requests.put",
+    "requests.request",
+    "httpx.get",
+    "httpx.post",
+    "socket.create_connection",
+    "socket.connect",
+    "base64.b64decode",
+    "base64.decodebytes",
+    "exec",
+    "eval",
+    "__import__",
+}
+_SETUP_SUSPICIOUS_IMPORT_PREFIXES = (
+    "subprocess",
+    "urllib.request",
+    "requests",
+    "httpx",
+)
+
+
+def _analyze_setup_py(setup_raw: str) -> Tuple[List[str], List[str]]:
+    """Return `(blocker_calls, caution_imports)` found in setup.py using AST alias resolution."""
+    try:
+        tree = ast.parse(setup_raw, filename="setup.py")
+    except SyntaxError:
+        hits = sorted(set(SETUP_PY_EXEC_RE.findall(setup_raw)))
+        return hits, []
+
+    mod_aliases: Dict[str, str] = {}
+    sym_aliases: Dict[str, str] = {}
+    suspicious_imports: Set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                if alias.asname:
+                    mod_aliases[bound] = alias.name
+                else:
+                    mod_aliases[bound] = bound
+                if alias.name.startswith(_SETUP_SUSPICIOUS_IMPORT_PREFIXES):
+                    suspicious_imports.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            mod = node.module
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                full = f"{mod}.{alias.name}"
+                sym_aliases[bound] = full
+                if full in _SETUP_DANGEROUS_TARGETS or mod.startswith(_SETUP_SUSPICIOUS_IMPORT_PREFIXES):
+                    suspicious_imports.add(full)
+
+    called_targets: Set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        resolved = ""
+        if isinstance(node.func, ast.Name):
+            fname = node.func.id
+            resolved = sym_aliases.get(fname, fname)
+        elif isinstance(node.func, ast.Attribute):
+            parts: List[str] = [node.func.attr]
+            cur: ast.AST = node.func.value
+            while isinstance(cur, ast.Attribute):
+                parts.append(cur.attr)
+                cur = cur.value
+            if isinstance(cur, ast.Name):
+                root = sym_aliases.get(cur.id) or mod_aliases.get(cur.id, cur.id)
+                parts.append(root)
+                resolved = ".".join(reversed(parts))
+            elif node.func.attr == "connect":
+                resolved = "socket.connect"
+
+        if resolved in _SETUP_DANGEROUS_TARGETS:
+            called_targets.add(resolved)
+        elif resolved.startswith(("subprocess.", "urllib.request.", "requests.", "httpx.")):
+            called_targets.add(resolved)
+
+    uncall_imports = sorted(suspicious_imports - called_targets)
+    return sorted(called_targets), uncall_imports
 _DEP_PKG_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 _TOML_QUOTED_STR_RE = re.compile(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'')
 
@@ -615,10 +721,14 @@ def analyze_manifests_and_red_flags(files: Dict[str, str]) -> Dict[str, Any]:
     if setup_raw:
         if "python" not in ecosystems:
             ecosystems.append("python")
-        hits = sorted(set(SETUP_PY_EXEC_RE.findall(setup_raw)))
-        if hits:
+        call_hits, import_hits = _analyze_setup_py(setup_raw)
+        if call_hits:
             red_flags.append(
-                f"BLOCKER: setup.py contains install-time exec/network/decode calls ({', '.join(hits[:4])})."
+                f"BLOCKER: setup.py contains install-time exec/network/decode calls ({', '.join(call_hits[:4])})."
+            )
+        elif import_hits:
+            red_flags.append(
+                f"CAUTION: setup.py imports install-time process/network capabilities ({', '.join(import_hits[:4])})."
             )
 
     for fname, doc_raw in sorted(files.items()):

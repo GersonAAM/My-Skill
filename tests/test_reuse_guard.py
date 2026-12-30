@@ -1570,6 +1570,19 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
             self.assertEqual(parser_fn(extras_toml), 3)
             self.assertEqual(parser_fn(poetry_toml), 3)
 
+        # 8. `from subprocess import run` (and aliased imports) in setup.py are caught via AST
+        alias_setup = inspect_candidate.analyze_manifests_and_red_flags(
+            {"setup.py": "from subprocess import run\nrun(['echo', 'pwn'])\n"}
+        )
+        self.assertEqual(alias_setup["security_signal"], "blocker")
+        self.assertIn("subprocess.run", alias_setup["red_flags"][0])
+
+        import_only_setup = inspect_candidate.analyze_manifests_and_red_flags(
+            {"setup.py": "from subprocess import run\n"}
+        )
+        self.assertEqual(import_only_setup["security_signal"], "caution")
+        self.assertIn("subprocess.run", import_only_setup["red_flags"][0])
+
     # [P16] Plugin manifests & Lifecycle Hooks (SessionStart inventory + PreToolUse Security Gate)
     def test_plugin_manifests_and_lifecycle_hooks(self) -> None:
         for rel in ("plugin.json", ".claude-plugin/plugin.json", "hooks.json", "hooks/hooks.json"):

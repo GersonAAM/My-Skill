@@ -802,14 +802,14 @@ class ReuseGuardTestSuite(unittest.TestCase):
                 self.assertIn("timed out", timeout_res["reason"])
                 self.assertNotIn("not installed", timeout_res["reason"])
 
-        # #19: GitHub search must query `pushedAt` (not `updatedAt`) and omit `--sort stars` by default
+        # #19: GitHub search must query `pushedAt` and `license` (not `updatedAt` or `licenseInfo`)
         fake_gh_json = json.dumps(
             [
                 {
                     "fullName": "acme/pg-mcp",
                     "description": "Lightweight Postgres MCP",
                     "pushedAt": "2026-11-20T10:15:00Z",
-                    "licenseInfo": {"spdxId": "MIT"},
+                    "license": {"key": "mit", "name": "MIT License"},
                     "stargazersCount": 42,
                     "url": "https://github.com/acme/pg-mcp",
                     "isArchived": False,
@@ -824,9 +824,13 @@ class ReuseGuardTestSuite(unittest.TestCase):
                 gh_cmd = mocked_gh.call_args[0][0]
                 self.assertNotIn("--sort", gh_cmd)
                 json_fields_idx = gh_cmd.index("--json") + 1
-                self.assertIn("pushedAt", gh_cmd[json_fields_idx])
-                self.assertNotIn("updatedAt", gh_cmd[json_fields_idx])
+                json_fields = gh_cmd[json_fields_idx].split(",")
+                self.assertIn("pushedAt", json_fields)
+                self.assertIn("license", json_fields)
+                self.assertNotIn("licenseInfo", json_fields)
+                self.assertNotIn("updatedAt", json_fields)
                 self.assertEqual(gh_res["results"][0]["pushed"], "2026-11-20")
+                self.assertEqual(gh_res["results"][0]["license"], "mit")
 
     # ------------------------------------------------------------------
     # #17: SKILL.md frontmatter narrow trigger & explicit exclusions
@@ -1308,20 +1312,25 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
                 },
             ]
         }
-        # Unauthenticated gh error automatically triggers urllib REST fallback
-        with mock.patch.object(search_external.shutil, "which", return_value="/usr/bin/gh"), \
-                mock.patch.object(
-                    search_external,
-                    "run_cmd",
-                    return_value=(1, "", "gh: To use GitHub CLI in automation, set the GH_TOKEN environment variable."),
-                ), \
-                mock.patch.object(search_external, "http_get_json", return_value=(rest_payload, None)):
-            gh_res = search_external.search_github_repos("mcp postgres", limit=5, timeout_sec=5)
-            self.assertTrue(gh_res["available"])
-            self.assertEqual(gh_res["via"], "github-rest-api")
-            self.assertEqual(len(gh_res["results"]), 1)
-            self.assertEqual(gh_res["results"][0]["repo"], "modelcontextprotocol/servers")
-            self.assertEqual(gh_res["results"][0]["pushed"], "2026-12-20")
+        # Any gh error (not only auth errors) automatically triggers urllib REST fallback
+        for gh_stderr in (
+            "gh: To use GitHub CLI in automation, set the GH_TOKEN environment variable.",
+            "Unknown JSON field: \"licenseInfo\"",
+            "HTTP 502: Bad Gateway",
+        ):
+            with mock.patch.object(search_external.shutil, "which", return_value="/usr/bin/gh"), \
+                    mock.patch.object(
+                        search_external,
+                        "run_cmd",
+                        return_value=(1, "", gh_stderr),
+                    ), \
+                    mock.patch.object(search_external, "http_get_json", return_value=(rest_payload, None)):
+                gh_res = search_external.search_github_repos("mcp postgres", limit=5, timeout_sec=5)
+                self.assertTrue(gh_res["available"], gh_stderr)
+                self.assertEqual(gh_res["via"], "github-rest-api")
+                self.assertEqual(len(gh_res["results"]), 1)
+                self.assertEqual(gh_res["results"][0]["repo"], "modelcontextprotocol/servers")
+                self.assertEqual(gh_res["results"][0]["pushed"], "2026-12-20")
 
         mcp_payload = {
             "servers": [

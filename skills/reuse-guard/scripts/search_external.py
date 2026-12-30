@@ -370,19 +370,28 @@ def _search_github_rest_fallback(
     return {"available": True, "sort": sort_by, "via": "github-rest-api", "results": repos}
 
 
-def _should_fallback_from_gh_error(stderr_msg: str) -> bool:
-    low = stderr_msg.lower()
-    return any(
-        marker in low
-        for marker in (
-            "gh_token",
-            "auth login",
-            "not logged in",
-            "authentication",
-            "http 401",
-            "bad credentials",
-        )
+def _fallback_after_gh_error(
+    gh_error_msg: str,
+    query: str,
+    limit: int,
+    timeout_sec: int,
+    sort_by: str,
+    include_archived: bool,
+) -> Dict[str, Any]:
+    fallback = _search_github_rest_fallback(
+        query,
+        limit=limit,
+        timeout_sec=timeout_sec,
+        sort_by=sort_by,
+        include_archived=include_archived,
     )
+    if fallback.get("available"):
+        return fallback
+    return {
+        "available": False,
+        "reason": f"gh search failed ({gh_error_msg}) and {fallback.get('reason', 'REST fallback unavailable')}",
+        "results": [],
+    }
 
 
 def search_github_repos(
@@ -411,7 +420,7 @@ def search_github_repos(
         "--limit",
         str(fetch_limit),
         "--json",
-        "fullName,description,pushedAt,licenseInfo,stargazersCount,url,isArchived",
+        "fullName,description,pushedAt,license,stargazersCount,url,isArchived",
     ]
     if sort_by in ("stars", "updated"):
         cmd.extend(["--sort", sort_by])
@@ -419,27 +428,26 @@ def search_github_repos(
     code, stdout, stderr = run_cmd(cmd, timeout_sec=timeout_sec)
     if code != 0:
         msg = " ".join(stderr.strip().split())[:180] or f"exit code {code}"
-        if _should_fallback_from_gh_error(msg):
-            fallback = _search_github_rest_fallback(
-                query,
-                limit=limit,
-                timeout_sec=timeout_sec,
-                sort_by=sort_by,
-                include_archived=include_archived,
-            )
-            if fallback.get("available"):
-                return fallback
-            return {
-                "available": False,
-                "reason": f"gh not authenticated and {fallback.get('reason', 'REST fallback unavailable')}",
-                "results": [],
-            }
-        return {"available": True, "error": msg, "results": []}
+        return _fallback_after_gh_error(
+            msg,
+            query=query,
+            limit=limit,
+            timeout_sec=timeout_sec,
+            sort_by=sort_by,
+            include_archived=include_archived,
+        )
 
     try:
         raw_items = json.loads(stdout) if stdout.strip() else []
     except json.JSONDecodeError as exc:
-        return {"available": True, "error": f"Invalid JSON from gh: {exc}", "results": []}
+        return _fallback_after_gh_error(
+            f"Invalid JSON from gh: {exc}",
+            query=query,
+            limit=limit,
+            timeout_sec=timeout_sec,
+            sort_by=sort_by,
+            include_archived=include_archived,
+        )
 
     repos: List[Dict[str, Any]] = []
     for item in raw_items:
@@ -447,12 +455,12 @@ def search_github_repos(
             continue
         if item.get("isArchived") and not include_archived:
             continue
-        lic_obj = item.get("licenseInfo")
+        lic_obj = item.get("license")
         license_key = "NONE"
         if isinstance(lic_obj, dict):
-            license_key = str(
-                lic_obj.get("spdxId") or lic_obj.get("key") or lic_obj.get("name") or "NONE"
-            )
+            raw_lic = str(lic_obj.get("key") or lic_obj.get("name") or "").strip()
+            if raw_lic and raw_lic.upper() not in ("NONE", "NOASSERTION"):
+                license_key = raw_lic
         pushed_raw = str(item.get("pushedAt", ""))
         pushed_date = pushed_raw[:10] if len(pushed_raw) >= 10 else pushed_raw
         repos.append(

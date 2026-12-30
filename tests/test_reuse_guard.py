@@ -2158,6 +2158,42 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         self.assertIn("ocr", winner["tags"])
         self.assertIn("stale", winner["tags"])
 
+    def test_register_and_doctor_use_dedupe_key_across_separator_styles(self) -> None:
+        r1 = register_tool.upsert_tool(
+            self.registry_file,
+            name="yt-transcript",
+            kind="mcp",
+            path="gh:acme/yt-mcp",
+            summary="YouTube transcript MCP",
+            tags="youtube",
+        )
+        self.assertEqual(r1["action"], "created")
+
+        # Registering `yt_transcript` updates `yt-transcript` instead of creating a duplicate
+        r2 = register_tool.upsert_tool(
+            self.registry_file,
+            name="yt_transcript",
+            tags="subtitles",
+        )
+        self.assertEqual(r2["action"], "updated")
+        self.assertEqual(r2["tool"]["name"], "yt-transcript")
+        self.assertEqual(len(register_tool.load_registry(self.registry_file)["tools"]), 1)
+
+        # Touch and remove also match via dedupe_key
+        t_res = register_tool.touch_tool(self.registry_file, "yt_transcript")
+        self.assertEqual(t_res["status"], "ok")
+        self.assertEqual(t_res["tool"]["use_count"], 1)
+
+        # Hand-edited collision in tools.json (`yt-transcript` + `yt_transcript`) is flagged by --doctor
+        raw = json.loads(self.registry_file.read_text(encoding="utf-8"))
+        dup = dict(raw["tools"][0])
+        dup["name"] = "yt_transcript"
+        raw["tools"].append(dup)
+        self.registry_file.write_text(json.dumps(raw), encoding="utf-8")
+        doc = register_tool.doctor_registry(self.registry_file)
+        self.assertFalse(doc["healthy"])
+        self.assertTrue(any(i["type"] == "duplicate_slug" for i in doc["issues"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,6 +30,7 @@ from _common import (  # noqa: E402
     VALID_ORIGINS,
     RegistryCorruptError,
     abs_path,
+    dedupe_key,
     expand_portable_path,
     find_secret_like,
     is_external_ref,
@@ -222,7 +223,10 @@ def _matches_name(entry_name: Any, raw_target: str, slug_target: str) -> bool:
         return False
     if entry_name.strip().lower() == raw_target.strip().lower():
         return True
-    return safe_slug(entry_name) == slug_target
+    if safe_slug(entry_name) == slug_target:
+        return True
+    target_key = dedupe_key(raw_target)
+    return bool(target_key and dedupe_key(entry_name) == target_key)
 
 
 def upsert_tool(
@@ -273,6 +277,12 @@ def upsert_tool(
         if existing_index is not None:
             action = "updated"
             prev = tools[existing_index]
+            prev_slug = safe_slug(str(prev.get("name", "")))
+            if prev_slug and prev_slug != slug:
+                warnings.append(
+                    f"Matched existing tool '{prev_slug}' via separator-insensitive key '{dedupe_key(slug)}'."
+                )
+                slug = prev_slug
             created_at = str(prev.get("created_at", now))
 
             prev_kind = str(prev.get("kind", "script"))
@@ -466,17 +476,17 @@ def doctor_registry(registry_path: Path) -> Dict[str, Any]:
         if not raw_name:
             issues.append({"type": "missing_name", "detail": f"Entry #{idx} has empty name."})
             continue
-        slug = safe_slug(raw_name)
-        if slug in seen_slugs:
+        dkey = dedupe_key(raw_name) or safe_slug(raw_name)
+        if dkey in seen_slugs:
             issues.append(
                 {
                     "type": "duplicate_slug",
                     "name": raw_name,
-                    "detail": f"Collides with '{seen_slugs[slug]}' under slug '{slug}'.",
+                    "detail": f"Collides with '{seen_slugs[dkey]}' under dedupe key '{dkey}'.",
                 }
             )
         else:
-            seen_slugs[slug] = raw_name
+            seen_slugs[dkey] = raw_name
 
         kind = str(entry.get("kind", "")).strip()
         if kind not in VALID_KINDS:
@@ -647,7 +657,7 @@ def import_discovered_tools(
     catalog = _scan_local.deduplicate_tools(filtered_entries, include_self=False)
 
     existing_doc = load_registry(registry_path)
-    existing_slugs = {safe_slug(str(t.get("name", ""))) for t in existing_doc["tools"]}
+    existing_keys = {dedupe_key(str(t.get("name", ""))) for t in existing_doc["tools"]}
     imported: List[str] = []
 
     for item in catalog:
@@ -661,7 +671,8 @@ def import_discovered_tools(
             slug = normalize_slug(str(item.get("name", "")))
         except ValueError:
             continue
-        if slug in existing_slugs:
+        dkey = dedupe_key(slug)
+        if dkey in existing_keys:
             continue
         tags_csv = ",".join(item.get("tags", []))
         origin = "built" if src == "registry-dir" else "installed"
@@ -675,7 +686,7 @@ def import_discovered_tools(
             origin=origin,
             dry_run=dry_run,
         )
-        existing_slugs.add(slug)
+        existing_keys.add(dkey)
         imported.append(slug)
 
     out: Dict[str, Any] = {

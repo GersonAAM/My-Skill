@@ -829,6 +829,9 @@ class ReuseGuardTestSuite(unittest.TestCase):
                 self.assertIn("license", json_fields)
                 self.assertNotIn("licenseInfo", json_fields)
                 self.assertNotIn("updatedAt", json_fields)
+                # Multi-word queries must be passed as separate arguments after `--` (not exact phrase)
+                dash_idx = gh_cmd.index("--")
+                self.assertEqual(gh_cmd[dash_idx + 1 :], ["postgres", "mcp"])
                 self.assertEqual(gh_res["results"][0]["pushed"], "2026-11-20")
                 self.assertEqual(gh_res["results"][0]["license"], "mit")
 
@@ -1355,6 +1358,40 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
             mcp_res = search_external.search_mcp_registry("postgres", limit=5, timeout_sec=5)
             self.assertTrue(mcp_res["available"])
             self.assertEqual(mcp_res["results"][0]["name"], "io.github.acme/postgres-mcp")
+
+        # Multi-word MCP query ("postgres database") searches per term and ranks multi-term matches first
+        def fake_mcp_by_url(url: str, timeout_sec: int, headers=None):
+            if "search=postgres" in url:
+                return {
+                    "servers": [
+                        {
+                            "server": {
+                                "name": "io.github.acme/postgres-mcp",
+                                "description": "PostgreSQL database query server",
+                            }
+                        }
+                    ]
+                }, None
+            if "search=database" in url:
+                return {
+                    "servers": [
+                        {
+                            "server": {
+                                "name": "io.github.other/generic-database",
+                                "description": "Generic database connector",
+                            }
+                        }
+                    ]
+                }, None
+            return {"servers": []}, None
+
+        with mock.patch.object(search_external, "http_get_json", side_effect=fake_mcp_by_url):
+            multi_mcp = search_external.search_mcp_registry("postgres database", limit=5, timeout_sec=5)
+            self.assertTrue(multi_mcp["available"])
+            self.assertEqual(
+                [r["name"] for r in multi_mcp["results"]],
+                ["io.github.acme/postgres-mcp", "io.github.other/generic-database"],
+            )
 
     # [P15] Static Security Gate candidate auditor (license, maintenance, footprint, red flags)
     def test_inspect_candidate_static_security_gate_audit(self) -> None:

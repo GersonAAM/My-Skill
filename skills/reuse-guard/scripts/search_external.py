@@ -18,7 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -56,6 +56,13 @@ SPANISH_ONLY_INDICATORS = {
     "sobre", "una", "unas", "unos", "usar", "utilidad",
 }
 
+MCP_QUERY_NOISE = {
+    "a", "an", "and", "cli", "for", "from", "helper", "in", "integration",
+    "mcp", "mcps", "modelcontextprotocol", "of", "on", "or", "plugin",
+    "plugins", "script", "server", "servers", "skill", "skills", "the",
+    "to", "tool", "tools", "utility", "with",
+}
+MAX_MCP_QUERY_TERMS = 4
 GITHUB_SEARCH_API = "https://api.github.com/search/repositories"
 MCP_REGISTRY_API = "https://registry.modelcontextprotocol.io/v0/servers"
 HTTP_USER_AGENT = "reuse-guard/1.1 (stdlib-only; +https://github.com/GersonAAM/My-Skill)"
@@ -412,11 +419,13 @@ def search_github_repos(
         )
 
     fetch_limit = min(max(limit + 3, 5), 20)
+    query_terms = [part for part in query.split() if part]
+    if not query_terms:
+        query_terms = [query]
     cmd = [
         gh_bin,
         "search",
         "repos",
-        query,
         "--limit",
         str(fetch_limit),
         "--json",
@@ -424,6 +433,8 @@ def search_github_repos(
     ]
     if sort_by in ("stars", "updated"):
         cmd.extend(["--sort", sort_by])
+    cmd.append("--")
+    cmd.extend(query_terms)
 
     code, stdout, stderr = run_cmd(cmd, timeout_sec=timeout_sec)
     if code != 0:
@@ -479,28 +490,25 @@ def search_github_repos(
     return {"available": True, "sort": sort_by, "results": repos}
 
 
-def search_mcp_registry(
-    query: str,
-    limit: int,
-    timeout_sec: int,
-) -> Dict[str, Any]:
-    """Read-only search against the official Model Context Protocol Registry API."""
-    params = {"search": query, "limit": str(min(max(limit, 1), 20))}
-    url = f"{MCP_REGISTRY_API}?{urlencode(params)}"
-    data, err = http_get_json(url, timeout_sec=min(timeout_sec, 8))
-    if err or not isinstance(data, dict):
-        return {
-            "available": False,
-            "reason": f"MCP registry unavailable ({err or 'invalid response'})",
-            "results": [],
-        }
+def _extract_mcp_search_terms(query: str) -> List[str]:
+    folded = fold_accents(query.lower())
+    raw_terms: List[str] = []
+    for tok in QUERY_TOKEN_RE.findall(folded):
+        clean = tok.strip(".-")
+        if len(clean) >= 2 and clean not in raw_terms:
+            raw_terms.append(clean)
+    if not raw_terms:
+        stripped = query.strip()
+        return [stripped] if stripped else []
+    specific = [t for t in raw_terms if t not in MCP_QUERY_NOISE]
+    chosen = specific if specific else raw_terms
+    return chosen[:MAX_MCP_QUERY_TERMS]
 
-    raw_servers = data.get("servers")
+
+def _parse_mcp_server_items(raw_servers: Any) -> List[Dict[str, str]]:
     if not isinstance(raw_servers, list):
-        return {"available": True, "results": []}
-
-    servers: List[Dict[str, str]] = []
-    seen = set()
+        return []
+    parsed: List[Dict[str, str]] = []
     for item in raw_servers:
         if not isinstance(item, dict):
             continue
@@ -508,9 +516,8 @@ def search_mcp_registry(
         if not isinstance(srv, dict):
             continue
         name = str(srv.get("name") or "").strip()
-        if not name or name in seen:
+        if not name:
             continue
-        seen.add(name)
         desc = " ".join(str(srv.get("description") or "").split())[:140]
         repo_url = ""
         repo_obj = srv.get("repository")
@@ -521,11 +528,79 @@ def search_mcp_registry(
             entry["version"] = str(srv["version"])
         if repo_url:
             entry["repository"] = repo_url
-        servers.append(entry)
-        if len(servers) >= limit:
-            break
+        parsed.append(entry)
+    return parsed
 
-    return {"available": True, "results": servers}
+
+def search_mcp_registry(
+    query: str,
+    limit: int,
+    timeout_sec: int,
+) -> Dict[str, Any]:
+    """Read-only search against the official Model Context Protocol Registry API.
+
+    Because the MCP Registry API filters server names by literal substring, multi-word
+    queries (like 'postgres database') are queried per term and combined by term coverage.
+    """
+    terms = _extract_mcp_search_terms(query)
+    if not terms:
+        return {"available": True, "results": []}
+
+    per_term_limit = str(min(max(limit * 2, 6), 20))
+    per_req_timeout = min(timeout_sec, 8)
+
+    def _fetch_term(term: str) -> Tuple[str, Optional[Any], Optional[str]]:
+        url = f"{MCP_REGISTRY_API}?{urlencode({'search': term, 'limit': per_term_limit})}"
+        data, err = http_get_json(url, timeout_sec=per_req_timeout)
+        return term, data, err
+
+    if len(terms) == 1:
+        term_responses = [_fetch_term(terms[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=len(terms)) as pool:
+            term_responses = list(pool.map(_fetch_term, terms))
+
+    candidates_by_name: Dict[str, Dict[str, str]] = {}
+    discovery_order: Dict[str, int] = {}
+    term_hits: Dict[str, Set[str]] = {}
+    any_ok = False
+    first_err: Optional[str] = None
+
+    for term, data, err in term_responses:
+        if err or not isinstance(data, dict):
+            if first_err is None:
+                first_err = err or "invalid response"
+            continue
+        any_ok = True
+        for entry in _parse_mcp_server_items(data.get("servers")):
+            name = entry["name"]
+            if name not in candidates_by_name:
+                candidates_by_name[name] = entry
+                discovery_order[name] = len(discovery_order)
+                term_hits[name] = set()
+            term_hits[name].add(term)
+
+    if not any_ok:
+        return {
+            "available": False,
+            "reason": f"MCP registry unavailable ({first_err or 'invalid response'})",
+            "results": [],
+        }
+
+    def _rank_key(name: str) -> Tuple[int, int, int]:
+        entry = candidates_by_name[name]
+        haystack = fold_accents(
+            f"{entry['name']} {entry.get('description', '')} {entry.get('repository', '')}".lower()
+        )
+        text_matches = sum(1 for t in terms if t in haystack)
+        api_matches = len(term_hits.get(name, set()))
+        return (-text_matches, -api_matches, discovery_order[name])
+
+    ranked_names = sorted(candidates_by_name.keys(), key=_rank_key)[:limit]
+    return {
+        "available": True,
+        "results": [candidates_by_name[n] for n in ranked_names],
+    }
 
 
 def format_table(payload: Dict[str, Any]) -> str:

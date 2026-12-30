@@ -1954,6 +1954,78 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         self.assertEqual(scan_local.detect_active_client({"CURSOR_TRACE_ID": "abc"}), "cursor")
         self.assertEqual(scan_local.detect_active_client({"OPENCODE": "1"}), "opencode")
 
+    def test_dry_run_never_mutates_registry_across_all_actions(self) -> None:
+        # --dry-run with --name must not create tools.json
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            code = register_tool.main(
+                [
+                    "--registry", str(self.registry_file),
+                    "--name", "dry-tool",
+                    "--kind", "cli",
+                    "--path", "gh:acme/dry-tool",
+                    "--summary", "Preview registration",
+                    "--dry-run",
+                ]
+            )
+        self.assertEqual(code, 0)
+        res = json.loads(buf.getvalue())
+        self.assertTrue(res["dry_run"])
+        self.assertFalse(self.registry_file.exists())
+
+        # --dry-run with --import-discovered must not write tools.json
+        fake_proj = self.base / "proj"
+        (fake_proj / "skills" / "demo-skill").mkdir(parents=True)
+        (fake_proj / "skills" / "demo-skill" / "SKILL.md").write_text(
+            "---\nname: demo-skill\ndescription: Demo\n---\n", encoding="utf-8"
+        )
+        buf_imp = io.StringIO()
+        with mock.patch.object(Path, "home", return_value=self.base / "empty-home"), \
+                mock.patch("sys.stdout", buf_imp):
+            code_imp = register_tool.main(
+                [
+                    "--registry", str(self.registry_file),
+                    "--import-discovered",
+                    "--project-dir", str(fake_proj),
+                    "--dry-run",
+                ]
+            )
+        self.assertEqual(code_imp, 0)
+        imp_res = json.loads(buf_imp.getvalue())
+        self.assertTrue(imp_res["dry_run"])
+        self.assertFalse(self.registry_file.exists())
+
+        # --dry-run with --touch, --remove, and --import-file preserves existing file byte-for-byte
+        register_tool.upsert_tool(
+            self.registry_file, name="real-tool", kind="cli", path="gh:acme/real", summary="Real"
+        )
+        before_bytes = self.registry_file.read_text(encoding="utf-8")
+        export_path = self.base / "inc.json"
+        export_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "tools": [
+                        {"name": "extra", "kind": "cli", "path": "gh:acme/extra", "summary": "Extra"}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        for cmd_args in (
+            ["--registry", str(self.registry_file), "--touch", "real-tool", "--dry-run"],
+            ["--registry", str(self.registry_file), "--remove", "real-tool", "--dry-run"],
+            ["--registry", str(self.registry_file), "--import-file", str(export_path), "--dry-run"],
+        ):
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(register_tool.main(cmd_args), 0)
+            self.assertEqual(self.registry_file.read_text(encoding="utf-8"), before_bytes)
+
+        # --dry-run combined with read-only flags (--list, --doctor, --export) is rejected
+        with mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(SystemExit):
+                register_tool.main(["--registry", str(self.registry_file), "--list", "--dry-run"])
+
 
 if __name__ == "__main__":
     unittest.main()

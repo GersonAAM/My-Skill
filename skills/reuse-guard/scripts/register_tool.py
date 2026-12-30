@@ -9,7 +9,7 @@ agent sessions never lose writes or corrupt the registry.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import json
 import os
@@ -236,6 +236,7 @@ def upsert_tool(
     origin: Optional[str] = None,
     usage: Optional[str] = None,
     merge_tags: bool = True,
+    dry_run: bool = False,
 ) -> Dict[str, Any]:
     """Create or partially update an entry.
 
@@ -251,7 +252,8 @@ def upsert_tool(
     if usage is not None:
         _reject_secrets("usage", usage)
 
-    with registry_lock(registry_path):
+    lock_ctx = nullcontext() if dry_run else registry_lock(registry_path)
+    with lock_ctx:
         registry = load_registry(registry_path)
         tools: List[Dict[str, Any]] = registry["tools"]
         now = utc_now_iso()
@@ -368,7 +370,8 @@ def upsert_tool(
         else:
             tools.append(entry)
 
-        _save_registry_atomic_unlocked(registry_path, registry)
+        if not dry_run:
+            _save_registry_atomic_unlocked(registry_path, registry)
 
     result: Dict[str, Any] = {
         "status": "ok",
@@ -376,15 +379,18 @@ def upsert_tool(
         "registry": str(registry_path),
         "tool": entry,
     }
+    if dry_run:
+        result["dry_run"] = True
     if warnings:
         result["warnings"] = warnings
     return result
 
 
-def touch_tool(registry_path: Path, name: str) -> Dict[str, Any]:
+def touch_tool(registry_path: Path, name: str, dry_run: bool = False) -> Dict[str, Any]:
     """Increment reuse telemetry (`use_count` and `last_used_at`) for a registered tool."""
     slug = normalize_slug(name)
-    with registry_lock(registry_path):
+    lock_ctx = nullcontext() if dry_run else registry_lock(registry_path)
+    with lock_ctx:
         registry = load_registry(registry_path)
         tools: List[Dict[str, Any]] = registry["tools"]
         idx = next(
@@ -392,12 +398,15 @@ def touch_tool(registry_path: Path, name: str) -> Dict[str, Any]:
             None,
         )
         if idx is None:
-            return {
+            res_nf: Dict[str, Any] = {
                 "status": "not_found",
                 "action": "none",
                 "name": slug,
                 "registry": str(registry_path),
             }
+            if dry_run:
+                res_nf["dry_run"] = True
+            return res_nf
         now = utc_now_iso()
         target = dict(tools[idx])
         try:
@@ -407,13 +416,17 @@ def touch_tool(registry_path: Path, name: str) -> Dict[str, Any]:
         target["use_count"] = prev_count + 1
         target["last_used_at"] = now
         tools[idx] = target
-        _save_registry_atomic_unlocked(registry_path, registry)
-    return {
+        if not dry_run:
+            _save_registry_atomic_unlocked(registry_path, registry)
+    res_ok: Dict[str, Any] = {
         "status": "ok",
         "action": "touched",
         "registry": str(registry_path),
         "tool": target,
     }
+    if dry_run:
+        res_ok["dry_run"] = True
+    return res_ok
 
 
 def doctor_registry(registry_path: Path) -> Dict[str, Any]:
@@ -501,7 +514,8 @@ def doctor_registry(registry_path: Path) -> Dict[str, Any]:
 def prune_registry(registry_path: Path, dry_run: bool = False) -> Dict[str, Any]:
     """Remove registered tools whose local filesystem path no longer exists."""
     removed_entries: List[Dict[str, str]] = []
-    with registry_lock(registry_path):
+    lock_ctx = nullcontext() if dry_run else registry_lock(registry_path)
+    with lock_ctx:
         registry = load_registry(registry_path)
         kept: List[Dict[str, Any]] = []
         for entry in registry["tools"]:
@@ -544,7 +558,9 @@ def export_portable_registry(registry_path: Path) -> Dict[str, Any]:
     }
 
 
-def import_portable_registry(registry_path: Path, import_file: Path) -> Dict[str, Any]:
+def import_portable_registry(
+    registry_path: Path, import_file: Path, dry_run: bool = False
+) -> Dict[str, Any]:
     """Merge entries from a portable exported JSON registry file into tools.json."""
     incoming = read_registry_document(import_file)
     if incoming is None:
@@ -573,21 +589,26 @@ def import_portable_registry(registry_path: Path, import_file: Path) -> Dict[str
             origin=origin_val,
             usage=usage_val,
             merge_tags=True,
+            dry_run=dry_run,
         )
         imported_names.append(res["tool"]["name"])
-    return {
+    out: Dict[str, Any] = {
         "status": "ok",
-        "action": "imported_file",
+        "action": "dry_run" if dry_run else "imported_file",
         "registry": str(registry_path),
         "imported_count": len(imported_names),
         "imported": imported_names,
     }
+    if dry_run:
+        out["dry_run"] = True
+    return out
 
 
 def import_discovered_tools(
     registry_path: Path,
     project_dir: Optional[str] = None,
     kind_filter: Optional[str] = None,
+    dry_run: bool = False,
 ) -> Dict[str, Any]:
     """Bootstrap tools.json from local unregistered tools, user skills, and user MCP configs."""
     import scan_local as _scan_local
@@ -625,22 +646,27 @@ def import_discovered_tools(
             summary=str(item.get("summary", "")) or f"Discovered {kind} ({slug})",
             tags=tags_csv,
             origin=origin,
+            dry_run=dry_run,
         )
         existing_slugs.add(slug)
         imported.append(slug)
 
-    return {
+    out: Dict[str, Any] = {
         "status": "ok",
-        "action": "imported_discovered",
+        "action": "dry_run" if dry_run else "imported_discovered",
         "registry": str(registry_path),
         "imported_count": len(imported),
         "imported": sorted(imported),
     }
+    if dry_run:
+        out["dry_run"] = True
+    return out
 
 
-def remove_tool(registry_path: Path, name: str) -> Dict[str, Any]:
+def remove_tool(registry_path: Path, name: str, dry_run: bool = False) -> Dict[str, Any]:
     slug = normalize_slug(name)
-    with registry_lock(registry_path):
+    lock_ctx = nullcontext() if dry_run else registry_lock(registry_path)
+    with lock_ctx:
         registry = load_registry(registry_path)
         before = len(registry["tools"])
         registry["tools"] = [
@@ -649,14 +675,17 @@ def remove_tool(registry_path: Path, name: str) -> Dict[str, Any]:
             if not _matches_name(t.get("name"), name, slug)
         ]
         removed = len(registry["tools"]) < before
-        if removed:
+        if removed and not dry_run:
             _save_registry_atomic_unlocked(registry_path, registry)
-    return {
+    out: Dict[str, Any] = {
         "status": "ok" if removed else "not_found",
         "action": "removed" if removed else "none",
         "name": slug,
         "registry": str(registry_path),
     }
+    if dry_run:
+        out["dry_run"] = True
+    return out
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -731,7 +760,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Preview --prune without modifying tools.json",
+        help="Preview registry mutations without writing to tools.json",
     )
     parser.add_argument(
         "--export",
@@ -764,6 +793,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.dry_run and (args.doctor or args.list_tools or args.export_portable):
+        parser.error("--dry-run cannot be combined with read-only flags (--doctor, --list, --export).")
     registry_path = resolve_registry_path(args.registry)
 
     try:
@@ -783,19 +814,24 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
 
         if args.import_file:
-            result = import_portable_registry(registry_path, abs_path(args.import_file))
+            result = import_portable_registry(
+                registry_path, abs_path(args.import_file), dry_run=args.dry_run
+            )
             print(json.dumps(result, ensure_ascii=False))
             return 0
 
         if args.import_discovered:
             result = import_discovered_tools(
-                registry_path, project_dir=args.project_dir, kind_filter=args.kind
+                registry_path,
+                project_dir=args.project_dir,
+                kind_filter=args.kind,
+                dry_run=args.dry_run,
             )
             print(json.dumps(result, ensure_ascii=False))
             return 0
 
         if args.touch:
-            result = touch_tool(registry_path, args.touch)
+            result = touch_tool(registry_path, args.touch, dry_run=args.dry_run)
             print(json.dumps(result, ensure_ascii=False))
             return 0 if result["status"] == "ok" else 1
 
@@ -810,7 +846,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
 
         if args.remove:
-            result = remove_tool(registry_path, args.remove)
+            result = remove_tool(registry_path, args.remove, dry_run=args.dry_run)
             print(json.dumps(result, ensure_ascii=False))
             return 0 if result["status"] == "ok" else 1
 
@@ -827,6 +863,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             origin=args.origin,
             usage=args.usage,
             merge_tags=not args.replace_tags,
+            dry_run=args.dry_run,
         )
         print(json.dumps(result, ensure_ascii=False))
         return 0

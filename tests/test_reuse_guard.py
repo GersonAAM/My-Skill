@@ -2503,6 +2503,29 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
             {"github-mcp", "postgres-mcp"},
         )
 
+    def test_list_all_honors_explicit_limit(self) -> None:
+        for i in range(4):
+            register_tool.upsert_tool(
+                self.registry_file,
+                name=f"tool-{i}",
+                kind="cli",
+                path=f"gh:acme/tool-{i}",
+                summary=f"Tool {i}",
+            )
+        all_res = self._scan(
+            "--list-all",
+            "--registry", str(self.registry_file),
+            "--no-default-paths",
+        )
+        self.assertEqual(len(all_res["matches"]), 4)
+        limited_res = self._scan(
+            "--list-all",
+            "--limit", "2",
+            "--registry", str(self.registry_file),
+            "--no-default-paths",
+        )
+        self.assertEqual(len(limited_res["matches"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

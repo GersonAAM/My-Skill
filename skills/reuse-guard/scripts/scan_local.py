@@ -2553,8 +2553,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--limit",
         type=int,
-        default=5,
-        help="Maximum results to return (default: 5 to keep LLM context compact)",
+        default=None,
+        help="Maximum results to return (default: 5 for --query, unlimited for --list-all)",
     )
     parser.add_argument(
         "--min-score",
@@ -2831,7 +2831,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             x["name"].lower(),
         )
     )
-    limit = max(1, args.limit) if not args.list_all else max(args.limit, len(scored) or 1)
+    if args.limit is not None:
+        limit = max(1, args.limit)
+    elif args.list_all:
+        limit = max(1, len(scored))
+    else:
+        limit = 5
     top_matches = scored[:limit]
 
     if args.format == "table":

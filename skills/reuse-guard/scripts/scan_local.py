@@ -104,6 +104,44 @@ STOPWORDS: Set[str] = {
     "with",
 }
 
+# Generic artifact-category words that add zero capability signal when combined with real domain terms
+# (e.g. "mcp postgres" should rank on "postgres", not match "github-mcp" on "mcp").
+QUERY_NOISE_TOKENS: Set[str] = {
+    "agent",
+    "agente",
+    "agentes",
+    "agents",
+    "cli",
+    "clis",
+    "conector",
+    "connector",
+    "helper",
+    "herramienta",
+    "herramientas",
+    "integracion",
+    "integration",
+    "mcp",
+    "mcps",
+    "modelcontextprotocol",
+    "plugin",
+    "plugins",
+    "script",
+    "scripts",
+    "server",
+    "servers",
+    "servidor",
+    "servidores",
+    "skill",
+    "skills",
+    "tool",
+    "tooling",
+    "tools",
+    "utilidad",
+    "utilities",
+    "utility",
+    "wrapper",
+}
+
 MCP_NOISE_TOKENS: Set[str] = {
     "active",
     "bash",
@@ -2335,8 +2373,21 @@ class PreparedToken:
             self.matcher.set_seq2(token)
 
 
+_QUERY_NOISE_STEMS: Set[str] = {stem_token(t) for t in QUERY_NOISE_TOKENS}
+
+
+def filter_query_noise(tokens: Sequence[str]) -> List[str]:
+    """Drop generic category noise tokens (like `mcp`, `cli`, `skill`) when domain tokens remain."""
+    if len(tokens) <= 1:
+        return list(tokens)
+    specific = [
+        t for t in tokens if t not in QUERY_NOISE_TOKENS and stem_token(t) not in _QUERY_NOISE_STEMS
+    ]
+    return specific if specific else list(tokens)
+
+
 def prepare_query(query_tokens: Sequence[str]) -> List[PreparedToken]:
-    return [PreparedToken(tok) for tok in query_tokens]
+    return [PreparedToken(tok) for tok in filter_query_noise(query_tokens)]
 
 
 FUZZY_MIN_RATIO = 0.80
@@ -2377,7 +2428,9 @@ def score_tool(
     """Compute lexical retrieval score (0.0-1.0) for candidate ranking."""
     if not query_tokens:
         return 0.0
-    prepared_tokens = prepared if prepared is not None else prepare_query(query_tokens)
+    prepared_tokens = list(prepared) if prepared is not None else prepare_query(query_tokens)
+    if not prepared_tokens:
+        return 0.0
 
     name_tokens = set(tokenize(tool.get("name", "")))
     tag_tokens: Set[str] = set()
@@ -2435,12 +2488,12 @@ def score_tool(
         per_token_scores.append(best)
 
     avg_score = _aggregate_scores(per_token_scores)
-    if len(query_tokens) == 1:
+    if len(prepared_tokens) == 1:
         # Preserve exact/synonym hits in name or tags (>= 0.85); damp summary-only/fuzzy single-word hits
         single = avg_score if avg_score >= 0.85 else (avg_score * 0.80)
         return round(min(1.0, single), 3)
 
-    coverage = matched_count / len(query_tokens)
+    coverage = matched_count / len(prepared_tokens)
     final_score = (avg_score * 0.75) + (coverage * 0.25)
     return round(min(1.0, final_score), 3)
 

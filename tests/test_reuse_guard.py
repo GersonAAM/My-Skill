@@ -2331,6 +2331,40 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         self.assertEqual(exported["profile_owner"], "team-platform")
         self.assertEqual(exported["tools"][0]["pinned_version"], "2.4.1")
 
+    def test_query_noise_tokens_stripped_so_mcp_postgres_ignores_github_mcp(self) -> None:
+        register_tool.upsert_tool(
+            self.registry_file,
+            name="github-mcp",
+            kind="mcp",
+            path="gh:acme/github-mcp",
+            summary="GitHub issues and PR operations",
+            tags="github,issues,prs",
+        )
+        register_tool.upsert_tool(
+            self.registry_file,
+            name="postgres-mcp",
+            kind="mcp",
+            path="gh:acme/postgres-mcp",
+            summary="PostgreSQL query inspector",
+            tags="postgres,sql",
+        )
+        res = self._scan(
+            "--query", "mcp postgres",
+            "--registry", str(self.registry_file),
+            "--no-default-paths",
+        )
+        self.assertEqual([m["name"] for m in res["matches"]], ["postgres-mcp"])
+        # Searching "mcp" alone (no other tokens) still keeps "mcp" and finds both
+        res_only_mcp = self._scan(
+            "--query", "mcp",
+            "--registry", str(self.registry_file),
+            "--no-default-paths",
+        )
+        self.assertEqual(
+            {m["name"] for m in res_only_mcp["matches"]},
+            {"github-mcp", "postgres-mcp"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -289,6 +289,8 @@ class ReuseGuardTestSuite(unittest.TestCase):
         )
         self.assertTrue(os.path.isabs(rel_res["tool"]["path"]))
         self.assertTrue(rel_res["tool"]["path"].endswith(os.path.join("tools", "my-cli")))
+        self.assertIn("warnings", rel_res)
+        self.assertTrue(any("does not exist" in w for w in rel_res["warnings"]))
 
         uri_res = register_tool.upsert_tool(
             self.registry_file,
@@ -299,6 +301,7 @@ class ReuseGuardTestSuite(unittest.TestCase):
             origin="forked",
         )
         self.assertEqual(uri_res["tool"]["path"], "gh:GersonAAM/My-Skill")
+        self.assertNotIn("warnings", uri_res)
 
         # #23: Partial update adds tags without clobbering origin='installed', summary, kind, or path
         partial = register_tool.upsert_tool(

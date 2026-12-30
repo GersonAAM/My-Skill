@@ -295,6 +295,8 @@ def upsert_tool(
                 final_path = normalize_path_or_ref(path, registry_path)
                 if prev_path and final_path != prev_path:
                     warnings.append(f"Changed path from '{prev_path}' to '{final_path}'.")
+                if not is_external_ref(final_path) and not Path(final_path).exists():
+                    warnings.append(f"Local path '{final_path}' does not exist.")
             else:
                 if not prev_path:
                     raise ValueError("Path is required when existing entry has no path.")
@@ -342,6 +344,8 @@ def upsert_tool(
                 raise ValueError(f"Invalid kind '{kind}'.")
             final_kind = kind
             final_path = normalize_path_or_ref(path, registry_path)
+            if not is_external_ref(final_path) and not Path(final_path).exists():
+                warnings.append(f"Local path '{final_path}' does not exist.")
             final_summary = " ".join(summary.strip().split())[:200]
             if not final_summary:
                 raise ValueError("Summary cannot be empty.")

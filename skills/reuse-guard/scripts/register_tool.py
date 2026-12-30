@@ -586,37 +586,188 @@ def export_portable_registry(registry_path: Path) -> Dict[str, Any]:
 def import_portable_registry(
     registry_path: Path, import_file: Path, dry_run: bool = False
 ) -> Dict[str, Any]:
-    """Merge entries from a portable exported JSON registry file into tools.json."""
+    """Atomically validate and merge all entries from a portable JSON registry file in one write."""
     incoming = read_registry_document(import_file)
     if incoming is None:
         raise ValueError(f"Import file '{import_file}' does not exist.")
-    imported_names: List[str] = []
-    for entry in incoming["tools"]:
+
+    now = utc_now_iso()
+    prepared_entries: List[Dict[str, Any]] = []
+
+    # Phase 1: Validate EVERY entry before touching tools.json so partial imports can never happen
+    for idx, entry in enumerate(incoming["tools"]):
         raw_name = str(entry.get("name", "")).strip()
         raw_kind = str(entry.get("kind", "")).strip()
         raw_path = str(entry.get("path", "")).strip()
-        raw_summary = str(entry.get("summary", "")).strip()
-        if not (raw_name and raw_kind and raw_path and raw_summary):
-            continue
-        raw_tags = entry.get("tags", [])
-        tags_csv = ",".join(t for t in raw_tags if isinstance(t, str)) if isinstance(raw_tags, list) else ""
-        origin_val = str(entry.get("origin", "installed")).strip()
-        if origin_val not in VALID_ORIGINS:
+        raw_summary = " ".join(str(entry.get("summary", "")).strip().split())[:200]
+        missing = [
+            fname
+            for fname, val in (
+                ("name", raw_name),
+                ("kind", raw_kind),
+                ("path", raw_path),
+                ("summary", raw_summary),
+            )
+            if not val
+        ]
+        if missing:
+            raise ValueError(
+                f"Invalid entry #{idx} in '{import_file}': missing required field(s) {', '.join(missing)}."
+            )
+        if raw_kind not in VALID_KINDS:
+            raise ValueError(
+                f"Invalid entry #{idx} ('{raw_name}') in '{import_file}': invalid kind '{raw_kind}'."
+            )
+        raw_origin = entry.get("origin")
+        if raw_origin is None or str(raw_origin).strip() == "":
             origin_val = "installed"
-        usage_val = entry.get("usage") if isinstance(entry.get("usage"), str) else None
-        res = upsert_tool(
-            registry_path,
-            name=raw_name,
-            kind=raw_kind,
-            path=raw_path,
-            summary=raw_summary,
-            tags=tags_csv,
-            origin=origin_val,
-            usage=usage_val,
-            merge_tags=True,
-            dry_run=dry_run,
+        else:
+            origin_val = str(raw_origin).strip()
+            if origin_val not in VALID_ORIGINS:
+                raise ValueError(
+                    f"Invalid entry #{idx} ('{raw_name}') in '{import_file}': invalid origin '{origin_val}'."
+                )
+
+        raw_tags = entry.get("tags", [])
+        if not isinstance(raw_tags, list):
+            raise ValueError(
+                f"Invalid entry #{idx} ('{raw_name}') in '{import_file}': 'tags' must be a list."
+            )
+        tags_csv = ",".join(t for t in raw_tags if isinstance(t, str))
+
+        usage_raw = entry.get("usage")
+        usage_val = " ".join(usage_raw.strip().split()) if isinstance(usage_raw, str) else None
+
+        _reject_secrets("name", raw_name)
+        _reject_secrets("path", raw_path)
+        _reject_secrets("summary", raw_summary)
+        if tags_csv:
+            _reject_secrets("tags", tags_csv)
+        if usage_val:
+            _reject_secrets("usage", usage_val)
+
+        slug = normalize_slug(raw_name)
+        norm_tags = normalize_tags(tags_csv)
+        norm_path = normalize_path_or_ref(raw_path, registry_path)
+
+        raw_created = entry.get("created_at")
+        created_at = (
+            str(raw_created).strip()
+            if isinstance(raw_created, str) and raw_created.strip()
+            else now
         )
-        imported_names.append(res["tool"]["name"])
+        raw_use_count = entry.get("use_count", 0)
+        try:
+            use_count = max(0, int(raw_use_count or 0))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid entry #{idx} ('{raw_name}') in '{import_file}': invalid 'use_count'."
+            ) from exc
+        raw_last_used = entry.get("last_used_at")
+        last_used_at = (
+            str(raw_last_used).strip()
+            if isinstance(raw_last_used, str) and raw_last_used.strip()
+            else ""
+        )
+
+        prepared_entries.append(
+            {
+                "raw_name": raw_name,
+                "slug": slug,
+                "kind": raw_kind,
+                "path": norm_path,
+                "summary": raw_summary,
+                "tags": norm_tags,
+                "origin": origin_val,
+                "usage": usage_val,
+                "created_at": created_at,
+                "use_count": use_count,
+                "last_used_at": last_used_at,
+            }
+        )
+
+    # Phase 2: Merge all validated entries in memory and write tools.json once
+    imported_names: List[str] = []
+    lock_ctx = nullcontext() if dry_run else registry_lock(registry_path)
+    with lock_ctx:
+        registry = load_registry(registry_path)
+        tools: List[Dict[str, Any]] = registry["tools"]
+
+        for item in prepared_entries:
+            existing_index = next(
+                (
+                    i
+                    for i, existing in enumerate(tools)
+                    if _matches_name(existing.get("name"), item["raw_name"], item["slug"])
+                ),
+                None,
+            )
+            if existing_index is not None:
+                prev = tools[existing_index]
+                final_slug = safe_slug(str(prev.get("name", ""))) or item["slug"]
+                merged_tags = set(item["tags"])
+                if isinstance(prev.get("tags"), list):
+                    for old_tag in prev["tags"]:
+                        if isinstance(old_tag, str):
+                            merged_tags.update(normalize_tags(old_tag))
+                prev_created = str(prev.get("created_at", "")).strip()
+                final_created = (
+                    min(prev_created, item["created_at"])
+                    if prev_created and item["created_at"]
+                    else (prev_created or item["created_at"] or now)
+                )
+                try:
+                    prev_count = max(0, int(prev.get("use_count", 0) or 0))
+                except (TypeError, ValueError):
+                    prev_count = 0
+                final_count = max(prev_count, item["use_count"])
+                prev_last = str(prev.get("last_used_at", "")).strip()
+                final_last = max(prev_last, item["last_used_at"])
+                final_usage = (
+                    item["usage"]
+                    if item["usage"] is not None
+                    else (str(prev["usage"]).strip() if isinstance(prev.get("usage"), str) else "")
+                )
+                new_entry: Dict[str, Any] = dict(prev)
+            else:
+                final_slug = item["slug"]
+                merged_tags = set(item["tags"])
+                final_created = item["created_at"]
+                final_count = item["use_count"]
+                final_last = item["last_used_at"]
+                final_usage = item["usage"] or ""
+                new_entry = {}
+
+            new_entry.update(
+                {
+                    "name": final_slug,
+                    "kind": item["kind"],
+                    "path": item["path"],
+                    "summary": item["summary"],
+                    "tags": sorted(merged_tags),
+                    "origin": item["origin"],
+                    "created_at": final_created,
+                    "updated_at": now,
+                }
+            )
+            if final_usage:
+                new_entry["usage"] = final_usage
+            else:
+                new_entry.pop("usage", None)
+            if final_count > 0:
+                new_entry["use_count"] = final_count
+            if final_last:
+                new_entry["last_used_at"] = final_last
+
+            if existing_index is not None:
+                tools[existing_index] = new_entry
+            else:
+                tools.append(new_entry)
+            imported_names.append(final_slug)
+
+        if prepared_entries and not dry_run:
+            _save_registry_atomic_unlocked(registry_path, registry)
+
     out: Dict[str, Any] = {
         "status": "ok",
         "action": "dry_run" if dry_run else "imported_file",

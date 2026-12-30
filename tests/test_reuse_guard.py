@@ -2211,6 +2211,65 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         found = scan_local.discover_skills_in_dir(skills_root, "user-skill")
         self.assertEqual({e["name"] for e in found}, {"build", "dist", "env", "target"})
 
+    def test_import_file_is_atomic_on_invalid_entry_and_preserves_telemetry(self) -> None:
+        bad_import = self.base / "bad_import.json"
+        bad_import.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "tools": [
+                        {
+                            "name": "valid-first",
+                            "kind": "cli",
+                            "path": "gh:acme/first",
+                            "summary": "First valid tool",
+                        },
+                        {
+                            "name": "broken-second",
+                            "kind": "not-a-valid-kind",
+                            "path": "gh:acme/second",
+                            "summary": "Invalid kind must abort before writing valid-first",
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaises(ValueError):
+            register_tool.import_portable_registry(self.registry_file, bad_import)
+        # Zero partial writes!
+        self.assertFalse(self.registry_file.exists())
+
+        # Valid import writes once and preserves created_at, use_count, and last_used_at
+        good_import = self.base / "good_import.json"
+        good_import.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "tools": [
+                        {
+                            "name": "synced-tool",
+                            "kind": "mcp",
+                            "path": "gh:acme/synced",
+                            "summary": "Synced across dotfiles",
+                            "tags": ["sync"],
+                            "origin": "installed",
+                            "created_at": "2025-05-10T12:00:00Z",
+                            "use_count": 7,
+                            "last_used_at": "2026-10-01T08:30:00Z",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        res = register_tool.import_portable_registry(self.registry_file, good_import)
+        self.assertEqual(res["imported_count"], 1)
+        stored = register_tool.load_registry(self.registry_file)["tools"][0]
+        self.assertEqual(stored["created_at"], "2025-05-10T12:00:00Z")
+        self.assertEqual(stored["use_count"], 7)
+        self.assertEqual(stored["last_used_at"], "2026-10-01T08:30:00Z")
+
 
 if __name__ == "__main__":
     unittest.main()

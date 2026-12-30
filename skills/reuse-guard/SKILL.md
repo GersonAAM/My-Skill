@@ -86,10 +86,12 @@ python3 "<SKILL_DIR>/scripts/register_tool.py" \
   --name "<tool-name>" \
   --kind "<mcp|skill|script|cli|workflow>" \
   --path "<local-path-or-clean-uri>" \
+  --origin "<built|installed|forked>" \
   --tags "tag1,tag2,synonym1" \
   --summary "<one-line description of the problem it solves>" \
   --usage "<optional invocation hint without secrets>"
 ```
 
-- `--path`, `--summary`, and `--usage` reject credential-like tokens, webhooks, and URIs with embedded passwords/API keys; reference environment variable names (`$API_KEY`) instead.
+- Pass `--origin installed` for approved third-party tools, `--origin forked` for adapted forks, or `--origin built` for newly authored tools.
+- `--path`, `--tags`, `--summary`, and `--usage` reject credential-like tokens, webhooks, and URIs with embedded passwords/API keys; reference environment variable names (`$API_KEY`) instead.
 - Use `--doctor` to audit broken paths or `--prune` to clean deleted local tools.

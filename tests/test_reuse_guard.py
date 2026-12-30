@@ -845,8 +845,10 @@ class ReuseGuardTestSuite(unittest.TestCase):
         skill_dir = REPO_ROOT / "skills" / "reuse-guard"
         skill_md = skill_dir / "SKILL.md"
         self.assertTrue(skill_md.is_file())
-        meta = scan_local.parse_frontmatter(skill_md.read_text(encoding="utf-8"))
+        skill_text = skill_md.read_text(encoding="utf-8")
+        meta = scan_local.parse_frontmatter(skill_text)
         self.assertEqual(meta.get("name"), "reuse-guard")
+        self.assertIn("--origin", skill_text)
         desc = meta.get("description", "")
         self.assertIn("MCP", desc)
         self.assertIn("Do NOT use", desc)

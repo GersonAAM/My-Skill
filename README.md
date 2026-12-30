@@ -193,6 +193,7 @@ python3 skills/reuse-guard/scripts/register_tool.py \
   --name "yt-transcript" \
   --kind "mcp" \
   --path "~/.agent-registry/tools/yt-transcript" \
+  --origin "built" \
   --tags "youtube,transcript,subtitles,subtitulos" \
   --summary "Fetches and cleans YouTube video transcripts with timestamps" \
   --usage "uvx --from ~/.agent-registry/tools/yt-transcript yt-transcript-mcp"

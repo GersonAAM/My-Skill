@@ -130,7 +130,9 @@ My-Skill/
 ├── README.md                              # Overview, installation, and CLI reference
 ├── LICENSE                                # MIT License
 ├── plugin.json                            # Native Antigravity / Gemini plugin manifest
-├── hooks.json                             # Optional SessionStart & PreToolUse Security Gate hooks
+├── hooks.json                             # Antigravity SessionStart & PreToolUse Security Gate hooks
+├── hooks/
+│   └── hooks.json                         # Claude Code plugin lifecycle hooks (${CLAUDE_PLUGIN_ROOT})
 ├── .claude-plugin/
 │   └── plugin.json                        # Claude Code plugin manifest
 ├── .agents/

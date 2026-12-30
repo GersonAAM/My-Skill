@@ -1477,11 +1477,27 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
 
     # [P16] Plugin manifests & Lifecycle Hooks (SessionStart inventory + PreToolUse Security Gate)
     def test_plugin_manifests_and_lifecycle_hooks(self) -> None:
-        for rel in ("plugin.json", ".claude-plugin/plugin.json", "hooks.json"):
+        for rel in ("plugin.json", ".claude-plugin/plugin.json", "hooks.json", "hooks/hooks.json"):
             p = REPO_ROOT / rel
             self.assertTrue(p.is_file(), f"Missing {rel}")
             parsed = json.loads(p.read_text(encoding="utf-8"))
             self.assertIsInstance(parsed, dict)
+
+        agy_hooks = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
+        self.assertIn("reuse-guard-registry-context", agy_hooks)
+        self.assertIn("reuse-guard-security-gate", agy_hooks)
+
+        claude_hooks_doc = json.loads((REPO_ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+        self.assertIn("hooks", claude_hooks_doc)
+        claude_hooks = claude_hooks_doc["hooks"]
+        self.assertIn("SessionStart", claude_hooks)
+        self.assertIn("PreToolUse", claude_hooks)
+        pre_group = claude_hooks["PreToolUse"][0]
+        self.assertEqual(pre_group["matcher"], "Bash")
+        for group in (claude_hooks["SessionStart"][0], pre_group):
+            cmd_str = group["hooks"][0]["command"]
+            self.assertIn("${CLAUDE_PLUGIN_ROOT}/skills/reuse-guard/scripts/hook_handler.py", cmd_str)
+            self.assertNotIn("./skills/", cmd_str)
 
         # Empty registry -> SessionStart emits `{}` (zero token waste)
         empty_out = hook_handler.build_session_start_response(

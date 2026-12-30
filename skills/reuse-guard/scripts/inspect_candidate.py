@@ -77,9 +77,13 @@ WEAK_COPYLEFT_PREFIXES = ("LGPL", "MPL", "EPL", "CDDL")
 STRONG_COPYLEFT_PREFIXES = ("AGPL", "GPL", "SSPL", "CC-BY-NC", "BUSL")
 
 GITHUB_REPO_RE = re.compile(
-    r"^(?:https?://github\.com/|gh:|github:)?"
+    r"^(?:https?://(?:www\.)?github\.com/|gh:|github:)?"
     r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)"
-    r"/([A-Za-z0-9._-]+?)(?:\.git)?(?:@([A-Za-z0-9._-]+))?/?$"
+    r"/([A-Za-z0-9._-]+?)(?:\.git)?"
+    r"(?:"
+    r"@([A-Za-z0-9._-]+)"
+    r"|/(?:tree|blob)/([^/?#]+)(?:/([^?#]*))?"
+    r")?/?(?:\?[^#]*)?(?:#.*)?$"
 )
 
 INSTALL_LIFECYCLE_KEYS = ("preinstall", "install", "postinstall")
@@ -395,15 +399,52 @@ def _count_pyproject_dependencies(pyproject_raw: str) -> int:
 REQ_LINE_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 
 
-def parse_github_target(target: str) -> Optional[Tuple[str, str, Optional[str]]]:
-    """Return (owner, repo, optional_subskill) if target references a GitHub repo, else None."""
+def parse_github_target_details(target: str) -> Optional[Dict[str, Optional[str]]]:
+    """Parse GitHub repo references including `owner/repo`, `owner/repo@skill`, and `/tree/<ref>/<subpath>` URLs."""
     cleaned = target.strip()
-    if Path(os.path.expanduser(cleaned)).exists():
+    if not cleaned:
+        return None
+    if not cleaned.lower().startswith(("http://", "https://", "gh:", "github:")) and Path(
+        os.path.expanduser(cleaned)
+    ).exists():
         return None
     match = GITHUB_REPO_RE.match(cleaned)
     if not match:
         return None
-    return match.group(1), match.group(2), match.group(3)
+    owner, repo, subskill, ref, raw_subpath = (
+        match.group(1),
+        match.group(2),
+        match.group(3),
+        match.group(4),
+        match.group(5),
+    )
+    subpath: Optional[str] = None
+    if raw_subpath:
+        norm_sub = raw_subpath.strip("/")
+        if norm_sub.endswith(
+            ("/SKILL.md", "/README.md", "/package.json", "/pyproject.toml", "/requirements.txt", "/setup.py")
+        ):
+            norm_sub = norm_sub.rsplit("/", 1)[0]
+        elif norm_sub in ("SKILL.md", "README.md", "package.json", "pyproject.toml", "requirements.txt", "setup.py"):
+            norm_sub = ""
+        if norm_sub:
+            subpath = norm_sub
+    return {
+        "owner": owner,
+        "repo": repo,
+        "subskill": subskill,
+        "ref": ref,
+        "subpath": subpath,
+    }
+
+
+def parse_github_target(target: str) -> Optional[Tuple[str, str, Optional[str]]]:
+    """Return (owner, repo, optional_subskill_or_subpath) if target references a GitHub repo, else None."""
+    details = parse_github_target_details(target)
+    if details is None:
+        return None
+    assert details["owner"] is not None and details["repo"] is not None
+    return details["owner"], details["repo"], (details["subskill"] or details["subpath"])
 
 
 def classify_license(spdx_id: str) -> Tuple[str, str]:
@@ -675,9 +716,11 @@ def analyze_manifests_and_red_flags(files: Dict[str, str]) -> Dict[str, Any]:
     dep_count = 0
     ecosystems: List[str] = []
 
-    pkg_raw = files.get("package.json")
-    if pkg_raw:
-        ecosystems.append("node")
+    for fname, pkg_raw in sorted(files.items()):
+        if not pkg_raw or not (fname == "package.json" or fname.endswith("/package.json")):
+            continue
+        if "node" not in ecosystems:
+            ecosystems.append("node")
         try:
             pkg = json.loads(pkg_raw.lstrip("\ufeff"))
         except json.JSONDecodeError:
@@ -694,20 +737,23 @@ def analyze_manifests_and_red_flags(files: Dict[str, str]) -> Dict[str, Any]:
                         snippet = " ".join(cmd_val.strip().split())[:100]
                         if SUSPICIOUS_HOOK_RE.search(cmd_val):
                             red_flags.append(
-                                f"BLOCKER: package.json '{hook}' executes suspicious shell/network payload: `{snippet}`"
+                                f"BLOCKER: {fname} '{hook}' executes suspicious shell/network payload: `{snippet}`"
                             )
                         else:
                             red_flags.append(
-                                f"CAUTION: package.json defines lifecycle hook '{hook}': `{snippet}`"
+                                f"CAUTION: {fname} defines lifecycle hook '{hook}': `{snippet}`"
                             )
 
-    pyproject_raw = files.get("pyproject.toml")
-    if pyproject_raw:
-        ecosystems.append("python")
+    for fname, pyproject_raw in sorted(files.items()):
+        if not pyproject_raw or not (fname == "pyproject.toml" or fname.endswith("/pyproject.toml")):
+            continue
+        if "python" not in ecosystems:
+            ecosystems.append("python")
         dep_count += _count_pyproject_dependencies(pyproject_raw)
 
-    req_raw = files.get("requirements.txt")
-    if req_raw:
+    for fname, req_raw in sorted(files.items()):
+        if not req_raw or not (fname == "requirements.txt" or fname.endswith("/requirements.txt")):
+            continue
         if "python" not in ecosystems:
             ecosystems.append("python")
         for line in req_raw.splitlines():
@@ -717,18 +763,19 @@ def analyze_manifests_and_red_flags(files: Dict[str, str]) -> Dict[str, Any]:
             if REQ_LINE_RE.match(stripped):
                 dep_count += 1
 
-    setup_raw = files.get("setup.py")
-    if setup_raw:
+    for fname, setup_raw in sorted(files.items()):
+        if not setup_raw or not (fname == "setup.py" or fname.endswith("/setup.py")):
+            continue
         if "python" not in ecosystems:
             ecosystems.append("python")
         call_hits, import_hits = _analyze_setup_py(setup_raw)
         if call_hits:
             red_flags.append(
-                f"BLOCKER: setup.py contains install-time exec/network/decode calls ({', '.join(call_hits[:4])})."
+                f"BLOCKER: {fname} contains install-time exec/network/decode calls ({', '.join(call_hits[:4])})."
             )
         elif import_hits:
             red_flags.append(
-                f"CAUTION: setup.py imports install-time process/network capabilities ({', '.join(import_hits[:4])})."
+                f"CAUTION: {fname} imports install-time process/network capabilities ({', '.join(import_hits[:4])})."
             )
 
     for fname, doc_raw in sorted(files.items()):
@@ -797,7 +844,11 @@ def _github_get_json(url: str, timeout_sec: int) -> Tuple[Optional[Any], Optiona
 
 
 def _fetch_github_file(
-    owner: str, repo: str, rel_path: str, timeout_sec: int
+    owner: str,
+    repo: str,
+    rel_path: str,
+    timeout_sec: int,
+    ref: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
     """Fetch a single file from GitHub Contents API.
 
@@ -807,6 +858,8 @@ def _fetch_github_file(
     - `(text, None)` on successful read.
     """
     url = f"https://api.github.com/repos/{quote(owner)}/{quote(repo)}/contents/{quote(rel_path, safe='/')}"
+    if ref:
+        url += f"?ref={quote(ref)}"
     data, err = _github_get_json(url, timeout_sec=timeout_sec)
     if err:
         if err.startswith("HTTP 404:"):
@@ -831,13 +884,19 @@ def _fetch_github_file(
 
 
 def _list_github_dir(
-    owner: str, repo: str, dir_path: str, timeout_sec: int
+    owner: str,
+    repo: str,
+    dir_path: str,
+    timeout_sec: int,
+    ref: Optional[str] = None,
 ) -> Tuple[List[str], Optional[str]]:
     """List inspectable script files inside a GitHub repository directory.
 
     Returns `(file_paths, error_or_none)`. Missing directories (404) return `([], None)`.
     """
     url = f"https://api.github.com/repos/{quote(owner)}/{quote(repo)}/contents/{quote(dir_path, safe='/')}"
+    if ref:
+        url += f"?ref={quote(ref)}"
     data, err = _github_get_json(url, timeout_sec=timeout_sec)
     if err:
         if err.startswith("HTTP 404:"):
@@ -997,6 +1056,8 @@ def inspect_github_repo(
     repo: str,
     subskill: Optional[str],
     timeout_sec: int,
+    ref: Optional[str] = None,
+    subpath: Optional[str] = None,
 ) -> Dict[str, Any]:
     meta_url = f"https://api.github.com/repos/{quote(owner)}/{quote(repo)}"
     meta, err = _github_get_json(meta_url, timeout_sec=timeout_sec)
@@ -1017,9 +1078,20 @@ def inspect_github_repo(
     pushed_date = pushed_raw[:10] if len(pushed_raw) >= 10 else pushed_raw
     is_archived = bool(meta.get("archived"))
     stars = int(meta.get("stargazers_count", 0) or 0)
-    html_url = str(meta.get("html_url") or f"https://github.com/{owner}/{repo}")
+    base_html_url = str(meta.get("html_url") or f"https://github.com/{owner}/{repo}")
+    html_url = (
+        f"{base_html_url}/tree/{ref}/{subpath}"
+        if (ref and subpath)
+        else (f"{base_html_url}/tree/{ref}" if ref else base_html_url)
+    )
 
-    probe_paths = ["package.json", "pyproject.toml", "requirements.txt", "setup.py", "README.md", "SKILL.md"]
+    base_manifests = ("package.json", "pyproject.toml", "requirements.txt", "setup.py", "README.md", "SKILL.md")
+    probe_paths: List[str] = []
+    if subpath:
+        probe_paths.extend(f"{subpath}/{fname}" for fname in base_manifests)
+    else:
+        probe_paths.extend(base_manifests)
+
     subskill_candidates: List[Tuple[str, str]] = []
     if subskill:
         subskill_candidates = [
@@ -1033,11 +1105,21 @@ def inspect_github_repo(
     files: Dict[str, str] = {}
     read_errors: List[str] = []
 
+    def _fetch_one(p: str):
+        if ref:
+            return _fetch_github_file(owner, repo, p, timeout_sec, ref=ref)
+        return _fetch_github_file(owner, repo, p, timeout_sec)
+
+    def _list_dir(d: str):
+        if ref:
+            return _list_github_dir(owner, repo, d, timeout_sec, ref=ref)
+        return _list_github_dir(owner, repo, d, timeout_sec)
+
     def _consume_fetch_batch(paths: List[str]) -> None:
         if not paths:
             return
         with ThreadPoolExecutor(max_workers=4) as pool:
-            futs = {p: pool.submit(_fetch_github_file, owner, repo, p, timeout_sec) for p in paths}
+            futs = {p: pool.submit(_fetch_one, p) for p in paths}
             for p, fut in futs.items():
                 fetched = fut.result()
                 if fetched is None:
@@ -1052,6 +1134,16 @@ def inspect_github_repo(
     _consume_fetch_batch(probe_paths)
 
     skill_dirs_to_scan: List[str] = []
+    if subpath:
+        if f"{subpath}/SKILL.md" in files:
+            skill_dirs_to_scan.append(subpath)
+        elif not any(k.startswith(f"{subpath}/") for k in files) and not read_errors:
+            listed_sub, sub_err = _list_dir(subpath)
+            if sub_err is not None:
+                read_errors.append(sub_err)
+            elif not listed_sub:
+                read_errors.append(f"{subpath} (subpath not found or empty in repository)")
+
     if subskill:
         matched_subskill_dirs = [
             sdir for sdir, md_path in subskill_candidates if md_path in files
@@ -1087,7 +1179,7 @@ def inspect_github_repo(
     script_paths: List[str] = []
     for sdir in skill_dirs_to_scan:
         scripts_dir = f"{sdir}/scripts" if sdir else "scripts"
-        listed, list_err = _list_github_dir(owner, repo, scripts_dir, timeout_sec)
+        listed, list_err = _list_dir(scripts_dir)
         if list_err is not None:
             read_errors.append(list_err)
         else:
@@ -1117,7 +1209,12 @@ def inspect_github_repo(
         red_flags.append(f"UNKNOWN: {err_summary}")
         blockers.append(err_summary)
 
-    label = f"{owner}/{repo}@{subskill}" if subskill else f"{owner}/{repo}"
+    if subskill:
+        label = f"{owner}/{repo}@{subskill}"
+    elif subpath:
+        label = f"{owner}/{repo}/{subpath}"
+    else:
+        label = f"{owner}/{repo}"
     report: Dict[str, Any] = {
         "status": "ok",
         "source": "github",
@@ -1212,10 +1309,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    gh_target = parse_github_target(args.target)
-    if gh_target is not None:
-        owner, repo, subskill = gh_target
-        report = inspect_github_repo(owner, repo, subskill, timeout_sec=args.timeout)
+    gh_details = parse_github_target_details(args.target)
+    if gh_details is not None:
+        assert gh_details["owner"] is not None and gh_details["repo"] is not None
+        report = inspect_github_repo(
+            gh_details["owner"],
+            gh_details["repo"],
+            gh_details["subskill"],
+            timeout_sec=args.timeout,
+            ref=gh_details["ref"],
+            subpath=gh_details["subpath"],
+        )
     else:
         local_dir = abs_path(args.target)
         if not local_dir.is_dir():

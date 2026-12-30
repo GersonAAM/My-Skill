@@ -1583,6 +1583,43 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         self.assertEqual(import_only_setup["security_signal"], "caution")
         self.assertIn("subprocess.run", import_only_setup["red_flags"][0])
 
+        # 9. Supports GitHub `/tree/<ref>/<subpath>` and `/blob/<ref>/...` monorepo URLs
+        tree_details = inspect_candidate.parse_github_target_details(
+            "https://github.com/modelcontextprotocol/servers/tree/main/src/postgres"
+        )
+        self.assertEqual(
+            tree_details,
+            {
+                "owner": "modelcontextprotocol",
+                "repo": "servers",
+                "subskill": None,
+                "ref": "main",
+                "subpath": "src/postgres",
+            },
+        )
+
+        def fake_tree_github_json(url: str, timeout_sec: int):
+            if url.endswith("/repos/modelcontextprotocol/servers"):
+                return fake_meta, None
+            if url.endswith("/contents/src/postgres/package.json?ref=main"):
+                pkg_b64 = base64.b64encode(
+                    json.dumps({"name": "@mcp/pg", "dependencies": {"pg": "^8.11.0"}}).encode("utf-8")
+                ).decode("ascii")
+                return {"type": "file", "encoding": "base64", "content": pkg_b64}, None
+            return None, "HTTP 404: Not Found"
+
+        buf_tree = io.StringIO()
+        with mock.patch.object(inspect_candidate, "_github_get_json", side_effect=fake_tree_github_json), \
+                mock.patch("sys.stdout", buf_tree):
+            tree_code = inspect_candidate.main(
+                ["--target", "https://github.com/modelcontextprotocol/servers/tree/main/src/postgres"]
+            )
+        self.assertEqual(tree_code, 0)
+        tree_rep = json.loads(buf_tree.getvalue())
+        self.assertTrue(tree_rep["eligible_for_reuse"])
+        self.assertEqual(tree_rep["footprint"]["direct_dependencies"], 1)
+        self.assertIn("src/postgres/package.json", tree_rep["inspected_files"])
+
     # [P16] Plugin manifests & Lifecycle Hooks (SessionStart inventory + PreToolUse Security Gate)
     def test_plugin_manifests_and_lifecycle_hooks(self) -> None:
         for rel in ("plugin.json", ".claude-plugin/plugin.json", "hooks.json", "hooks/hooks.json"):

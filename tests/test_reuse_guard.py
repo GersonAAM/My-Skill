@@ -1515,9 +1515,14 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
             self.assertIn("skills/evil-sub/scripts/helper.py", joined_flags)
             self.assertIn("skills/evil-sub/scripts/bootstrap.sh", joined_flags)
 
-        # Own repo's reuse-guard skill scripts produce zero false-positive red flags
+        # Own repo's reuse-guard skill scripts produce zero false-positive red flags,
+        # and own repo root (whose README mentions `curl | sh`) is CAUTION, NOT disqualified
         own_skill_rep = inspect_candidate.inspect_local_directory(REPO_ROOT / "skills" / "reuse-guard")
         self.assertEqual(own_skill_rep["security"]["red_flags"], [])
+        own_repo_rep = inspect_candidate.inspect_local_directory(REPO_ROOT)
+        self.assertTrue(own_repo_rep["eligible_for_reuse"])
+        self.assertEqual(own_repo_rep["security"]["signal"], "caution")
+        self.assertEqual(own_repo_rep["blockers"], [])
 
     # [P16] Plugin manifests & Lifecycle Hooks (SessionStart inventory + PreToolUse Security Gate)
     def test_plugin_manifests_and_lifecycle_hooks(self) -> None:

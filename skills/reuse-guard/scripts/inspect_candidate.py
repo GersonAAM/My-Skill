@@ -394,10 +394,10 @@ def analyze_manifests_and_red_flags(files: Dict[str, str]) -> Dict[str, Any]:
                 red_flags.append(
                     f"BLOCKER: {fname} contains remote pipe-to-shell instructions (`curl/wget | sh` or `iwr | iex`)."
                 )
-        elif fname == "README.md":
-            if PIPE_TO_SHELL_RE.search(doc_raw):
+        elif fname == "README.md" or fname.endswith("/README.md"):
+            if PIPE_TO_SHELL_RE.search(doc_raw) or BASE64_EXEC_SHELL_RE.search(doc_raw):
                 red_flags.append(
-                    "BLOCKER: README.md contains remote pipe-to-shell instructions (`curl/wget | sh` or `iwr | iex`)."
+                    f"CAUTION: {fname} mentions remote pipe-to-shell instructions (`curl/wget | sh` or `iwr | iex`); verify install commands before running."
                 )
         elif _is_skill_script_path(fname):
             red_flags.extend(_audit_skill_script(fname, doc_raw))

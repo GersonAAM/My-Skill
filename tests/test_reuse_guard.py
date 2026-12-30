@@ -2576,6 +2576,33 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
             names,
         )
 
+    def test_unified_bilingual_vocabulary_and_stopwords(self) -> None:
+        common = sys.modules["_common"]
+        self.assertIs(scan_local.STOPWORDS, common.STOPWORDS)
+        # Every ES_TO_EN term and its translation MUST belong to the same local CONCEPT_CLUSTERS cluster
+        for es_word, en_word in common.ES_TO_EN.items():
+            self.assertTrue(
+                any(es_word in cluster and en_word in cluster for cluster in common.CONCEPT_CLUSTERS),
+                f"{es_word} -> {en_word} missing from CONCEPT_CLUSTERS",
+            )
+        # "carpeta" finds local `folder-sync` directly via unified bilingual clusters
+        register_tool.upsert_tool(
+            self.registry_file,
+            name="folder-sync",
+            kind="cli",
+            path="gh:acme/folder-sync",
+            summary="Synchronizes local folders cleanly",
+            tags="folder,sync",
+        )
+        res = self._scan(
+            "--query", "carpeta",
+            "--registry", str(self.registry_file),
+            "--no-default-paths",
+        )
+        self.assertEqual(len(res["matches"]), 1)
+        self.assertEqual(res["matches"][0]["name"], "folder-sync")
+        self.assertGreaterEqual(res["matches"][0]["score"], 0.85)
+
 
 if __name__ == "__main__":
     unittest.main()

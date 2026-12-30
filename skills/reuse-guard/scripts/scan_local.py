@@ -36,6 +36,7 @@ if _SCRIPT_DIR not in sys.path:
 from _common import (  # noqa: E402
     CONCEPT_CLUSTERS,
     SECRET_PREFIX_RE,
+    STOPWORDS,
     VALID_KINDS,
     VALID_ORIGINS,
     RegistryCorruptError,
@@ -62,47 +63,6 @@ SKILL_HEAD_CHARS = 16384
 README_HEAD_CHARS = 4096
 MANIFEST_HEAD_CHARS = 4096
 MAX_SCHEMA_TOOL_FILES = 256
-
-STOPWORDS: Set[str] = {
-    "a",
-    "al",
-    "an",
-    "and",
-    "con",
-    "create",
-    "crear",
-    "de",
-    "del",
-    "el",
-    "en",
-    "for",
-    "from",
-    "hacer",
-    "in",
-    "la",
-    "las",
-    "los",
-    "make",
-    "new",
-    "nuevo",
-    "nueva",
-    "of",
-    "on",
-    "or",
-    "para",
-    "por",
-    "script",
-    "server",
-    "skill",
-    "the",
-    "to",
-    "tool",
-    "un",
-    "una",
-    "use",
-    "using",
-    "with",
-}
 
 # Generic artifact-category words that add zero capability signal when combined with real domain terms
 # (e.g. "mcp postgres" should rank on "postgres", not match "github-mcp" on "mcp").

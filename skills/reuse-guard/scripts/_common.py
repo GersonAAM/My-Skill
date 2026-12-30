@@ -365,126 +365,111 @@ def read_registry_document(registry_path: Path) -> Optional[Dict[str, Any]]:
     return validate_registry_data(data, registry_path)
 
 
-# High-precision bilingual & technical synonym clusters (true translations and
-# canonical abbreviations only — avoids broad terms like "media", "web", or "model").
-CONCEPT_CLUSTERS: Tuple[Tuple[str, ...], ...] = (
-    ("youtube", "yt"),
+# Single source of truth for bilingual (EN <-> ES) & technical concept clusters.
+# Both `CONCEPT_CLUSTERS` (used by local search) and `ES_TO_EN` (used by external search)
+# are derived automatically from `BILINGUAL_CONCEPTS` so they can never drift apart.
+BILINGUAL_CONCEPTS: Tuple[Tuple[Tuple[str, ...], Dict[str, str]], ...] = (
+    (("youtube", "yt"), {}),
     (
-        "transcript",
-        "transcription",
-        "transcripcion",
-        "transcribir",
-        "subtitle",
-        "subtitulo",
-        "caption",
-        "srt",
-        "vtt",
+        ("transcript", "transcription", "transcribe", "subtitle", "subtitles", "caption", "srt", "vtt"),
+        {
+            "subtitulo": "subtitles",
+            "subtitulos": "subtitles",
+            "transcribir": "transcribe",
+            "transcripcion": "transcription",
+            "transcripciones": "transcriptions",
+        },
     ),
-    ("database", "db", "bbdd"),
-    ("postgres", "postgresql", "psql"),
-    ("browser", "navegador"),
-    ("scrape", "scraping", "scraper", "webscraping"),
-    ("email", "mail", "correo"),
-    ("notification", "notificacion"),
-    ("document", "documento"),
-    ("image", "imagen"),
-    ("repository", "repositorio", "repo"),
-    ("auth", "authentication", "autenticacion"),
-    ("container", "contenedor"),
-    ("kubernetes", "k8s"),
-    ("deploy", "deployment", "despliegue"),
-    ("test", "testing", "prueba"),
-    ("calendar", "calendario"),
-    ("spreadsheet", "planilla", "excel"),
-    ("voice", "voz", "speech"),
-    ("notebook", "jupyter", "ipynb"),
-    ("file", "archivo", "fichero"),
-    ("search", "buscar", "busqueda"),
-    ("download", "descargar", "descarga"),
-    ("extract", "extraer", "extraccion"),
-    ("message", "mensaje"),
-    ("invoice", "factura"),
-    ("payment", "pago"),
-    ("security", "seguridad"),
-    ("cloud", "nube"),
-    ("storage", "almacenamiento"),
-    ("automation", "automatizacion", "automatizar", "automatizado"),
-    ("translate", "traducir", "traduccion"),
-    ("chart", "grafico", "grafica"),
+    (("database", "db"), {"bbdd": "database"}),
+    (("postgres", "postgresql", "psql"), {}),
+    (("browser",), {"navegador": "browser"}),
+    (("scrape", "scraping", "scraper", "webscraping"), {}),
+    (("email", "mail"), {"correo": "email", "correos": "email"}),
+    (("notification", "notifications"), {"notificacion": "notification", "notificaciones": "notifications"}),
+    (("document", "documents"), {"documento": "document", "documentos": "documents"}),
+    (("image", "images"), {"imagen": "image", "imagenes": "images"}),
+    (("repository", "repositories", "repo"), {"repositorio": "repository", "repositorios": "repositories"}),
+    (("auth", "authentication"), {"autenticacion": "authentication"}),
+    (("container", "containers"), {"contenedor": "container", "contenedores": "containers"}),
+    (("kubernetes", "k8s"), {}),
+    (("deploy", "deployment"), {"despliegue": "deployment"}),
+    (("test", "testing"), {"prueba": "testing", "pruebas": "testing"}),
+    (("calendar",), {"calendario": "calendar"}),
+    (("spreadsheet", "spreadsheets", "excel"), {"planilla": "spreadsheet", "planillas": "spreadsheets"}),
+    (("voice", "speech"), {"voz": "voice"}),
+    (("notebook", "jupyter", "ipynb"), {}),
+    (
+        ("file", "files"),
+        {"archivo": "files", "archivos": "files", "fichero": "files", "ficheros": "files"},
+    ),
+    (
+        ("folder", "folders", "directory", "directories"),
+        {
+            "carpeta": "folder",
+            "carpetas": "folders",
+            "directorio": "directory",
+            "directorios": "directories",
+        },
+    ),
+    (("search",), {"buscar": "search", "busqueda": "search"}),
+    (("download", "downloads"), {"descarga": "download", "descargar": "download", "descargas": "downloads"}),
+    (("extract", "extraction"), {"extraer": "extract", "extraccion": "extraction"}),
+    (("message", "messages"), {"mensaje": "messages", "mensajes": "messages"}),
+    (("invoice", "invoices"), {"factura": "invoices", "facturas": "invoices"}),
+    (("payment", "payments"), {"pago": "payments", "pagos": "payments"}),
+    (("security",), {"seguridad": "security"}),
+    (("cloud",), {"nube": "cloud"}),
+    (("storage",), {"almacenamiento": "storage"}),
+    (
+        ("automation", "automate"),
+        {
+            "automatizacion": "automation",
+            "automatizada": "automation",
+            "automatizado": "automation",
+            "automatizar": "automate",
+        },
+    ),
+    (("translate", "translation"), {"traducir": "translate", "traduccion": "translation"}),
+    (("chart", "charts"), {"grafica": "charts", "graficas": "charts", "grafico": "charts", "graficos": "charts"}),
+    (("code",), {"codigo": "code"}),
+    (("send",), {"enviar": "send"}),
+    (("read",), {"leer": "read"}),
+    (("webpage", "webpages"), {"pagina": "webpage", "paginas": "webpages"}),
+    (("table", "tables"), {"tabla": "tables", "tablas": "tables"}),
+    (("text",), {"texto": "text"}),
+    (("user", "users"), {"usuario": "users", "usuarios": "users"}),
 )
 
-# Spanish -> English keyword translations used to widen external (GitHub/skills) recall.
+CONCEPT_CLUSTERS: Tuple[Tuple[str, ...], ...] = tuple(
+    tuple(dict.fromkeys(list(en_terms) + list(es_map.keys()) + list(es_map.values())))
+    for en_terms, es_map in BILINGUAL_CONCEPTS
+)
+
 ES_TO_EN: Dict[str, str] = {
-    "almacenamiento": "storage",
-    "archivo": "files",
-    "archivos": "files",
-    "autenticacion": "authentication",
-    "automatizacion": "automation",
-    "automatizada": "automation",
-    "automatizado": "automation",
-    "automatizar": "automate",
-    "bbdd": "database",
-    "buscar": "search",
-    "busqueda": "search",
-    "calendario": "calendar",
-    "carpeta": "folder",
-    "carpetas": "folders",
-    "codigo": "code",
-    "contenedor": "container",
-    "contenedores": "containers",
-    "correo": "email",
-    "correos": "email",
-    "descarga": "download",
-    "descargar": "download",
-    "descargas": "downloads",
-    "despliegue": "deployment",
-    "documento": "document",
-    "documentos": "documents",
-    "enviar": "send",
-    "extraccion": "extraction",
-    "extraer": "extract",
-    "factura": "invoices",
-    "facturas": "invoices",
-    "fichero": "files",
-    "ficheros": "files",
-    "grafica": "charts",
-    "graficas": "charts",
-    "grafico": "charts",
-    "graficos": "charts",
-    "imagen": "image",
-    "imagenes": "images",
-    "leer": "read",
-    "mensaje": "messages",
-    "mensajes": "messages",
-    "navegador": "browser",
-    "notificacion": "notification",
-    "notificaciones": "notifications",
-    "nube": "cloud",
-    "pagina": "webpage",
-    "paginas": "webpages",
-    "pago": "payments",
-    "pagos": "payments",
-    "planilla": "spreadsheet",
-    "planillas": "spreadsheets",
-    "prueba": "testing",
-    "pruebas": "testing",
-    "repositorio": "repository",
-    "repositorios": "repositories",
-    "seguridad": "security",
-    "subtitulo": "subtitles",
-    "subtitulos": "subtitles",
-    "tabla": "tables",
-    "tablas": "tables",
-    "texto": "text",
-    "traduccion": "translation",
-    "traducir": "translate",
-    "transcribir": "transcribe",
-    "transcripcion": "transcription",
-    "transcripciones": "transcriptions",
-    "usuario": "users",
-    "usuarios": "users",
-    "voz": "voice",
+    es_word: en_word
+    for _, es_map in BILINGUAL_CONCEPTS
+    for es_word, en_word in es_map.items()
 }
+
+# Single shared EN + ES stopword sets used across local scanning and external query translation.
+EN_STOPWORDS = frozenset(
+    {
+        "a", "an", "and", "create", "for", "from", "in", "make", "new",
+        "of", "on", "or", "script", "server", "skill", "the", "to",
+        "tool", "use", "using", "with",
+    }
+)
+ES_STOPWORDS = frozenset(
+    {
+        "a", "al", "como", "con", "crear", "de", "del", "desde", "el", "en",
+        "entre", "hacer", "hacia", "herramienta", "herramientas", "la", "las",
+        "los", "mediante", "nueva", "nuevo", "o", "para", "por", "que",
+        "servidor", "sin", "sobre", "un", "una", "unas", "unos", "usar",
+        "utilidad", "y",
+    }
+)
+ES_ONLY_STOPWORDS = ES_STOPWORDS - EN_STOPWORDS - frozenset({"o", "y"})
+STOPWORDS = EN_STOPWORDS | ES_STOPWORDS
 
 # Multi-word Spanish phrases folded into a single English concept before tokenizing.
 PHRASE_REPLACEMENTS: Tuple[Tuple["re.Pattern[str]", str], ...] = (

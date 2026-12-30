@@ -27,7 +27,14 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-from _common import ES_TO_EN, apply_phrase_replacements, fold_accents  # noqa: E402
+from _common import (  # noqa: E402
+    EN_STOPWORDS,
+    ES_ONLY_STOPWORDS,
+    ES_STOPWORDS,
+    ES_TO_EN,
+    apply_phrase_replacements,
+    fold_accents,
+)
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -44,23 +51,10 @@ SKILL_ID_RE = re.compile(
 LINE_DECORATION_RE = re.compile(r"^[\s\-─│└├•*>]*(?:\d+[.)]\s*)?(?:npx\s+skills\s+add\s+)?")
 NPX_SKILLS_ADD_RE = re.compile(r"\bnpx\s+skills\s+add\b")
 QUERY_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9.+#-]*")
-SPANISH_STOPWORDS = {
-    "a", "al", "como", "con", "crear", "de", "del", "desde", "el", "en", "entre",
-    "hacer", "hacia", "herramienta", "herramientas", "la", "las", "los", "mediante",
-    "nueva", "nuevo", "o", "para", "por", "que", "servidor", "sin", "sobre", "un",
-    "una", "unas", "unos", "usar", "utilidad", "y",
-}
-SPANISH_ONLY_INDICATORS = {
-    "como", "crear", "del", "desde", "hacer", "hacia", "herramienta", "herramientas",
-    "las", "los", "mediante", "nueva", "nuevo", "para", "por", "que", "servidor",
-    "sobre", "una", "unas", "unos", "usar", "utilidad",
-}
 
-MCP_QUERY_NOISE = {
-    "a", "an", "and", "cli", "for", "from", "helper", "in", "integration",
-    "mcp", "mcps", "modelcontextprotocol", "of", "on", "or", "plugin",
-    "plugins", "script", "server", "servers", "skill", "skills", "the",
-    "to", "tool", "tools", "utility", "with",
+MCP_QUERY_NOISE = set(EN_STOPWORDS) | {
+    "cli", "helper", "integration", "mcp", "mcps", "modelcontextprotocol",
+    "plugin", "plugins", "scripts", "servers", "skills", "tools", "utility",
 }
 MAX_MCP_QUERY_TERMS = 4
 GITHUB_SEARCH_API = "https://api.github.com/search/repositories"
@@ -214,7 +208,7 @@ def translate_query(query: str) -> str:
     folded = fold_accents(query.lower())
     replaced = apply_phrase_replacements(folded)
     raw_tokens = QUERY_TOKEN_RE.findall(replaced)
-    has_spanish_indicator = any(tok in SPANISH_ONLY_INDICATORS for tok in raw_tokens)
+    has_spanish_indicator = any(tok in ES_ONLY_STOPWORDS for tok in raw_tokens)
     translated_any = (replaced != folded) or has_spanish_indicator
     out: List[str] = []
     for tok in raw_tokens:
@@ -225,7 +219,7 @@ def translate_query(query: str) -> str:
             out.append(tok)
     if not translated_any:
         return query
-    kept = [tok for tok in out if tok not in SPANISH_STOPWORDS]
+    kept = [tok for tok in out if tok not in ES_STOPWORDS]
     return " ".join(kept) if kept else query
 
 

@@ -2627,6 +2627,154 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         self.assertEqual(claude_manifest["version"], common.VERSION)
         self.assertIn(f"reuse-guard/{common.VERSION}", common.HTTP_USER_AGENT)
 
+    def test_inspect_npm_pypi_mcp_and_osv_vulnerabilities(self) -> None:
+        # 1. Target parsing
+        self.assertEqual(
+            inspect_candidate.parse_package_target("npm:@modelcontextprotocol/server-postgres@0.6.2"),
+            ("npm", "@modelcontextprotocol/server-postgres", "0.6.2"),
+        )
+        self.assertEqual(
+            inspect_candidate.parse_package_target("npm:foo"),
+            ("npm", "foo", None),
+        )
+        self.assertEqual(
+            inspect_candidate.parse_package_target("pypi:fastmcp==0.4.1"),
+            ("pypi", "fastmcp", "0.4.1"),
+        )
+        self.assertEqual(
+            inspect_candidate.parse_package_target("mcp:io.github.acme/postgres-mcp"),
+            ("mcp", "io.github.acme/postgres-mcp", None),
+        )
+        self.assertEqual(
+            inspect_candidate.parse_package_target("https://www.npmjs.com/package/@acme/tool/v/1.2.3"),
+            ("npm", "@acme/tool", "1.2.3"),
+        )
+        self.assertEqual(
+            inspect_candidate.parse_package_target("https://pypi.org/project/httpx/0.27.2/"),
+            ("pypi", "httpx", "0.27.2"),
+        )
+
+        # 2. npm package: clean pinned + matching repo + no OSV vulns -> PASS
+        npm_doc = {
+            "dist-tags": {"latest": "1.2.3"},
+            "time": {"1.2.3": "2026-12-01T00:00:00Z"},
+            "versions": {
+                "1.2.3": {
+                    "name": "@acme/pg-mcp",
+                    "version": "1.2.3",
+                    "license": "MIT",
+                    "description": "Postgres MCP server",
+                    "repository": {"type": "git", "url": "git+https://github.com/acme/pg-mcp.git"},
+                    "dependencies": {"pg": "8.11.0"},
+                }
+            },
+        }
+        with mock.patch.object(inspect_candidate, "http_get_json", return_value=(npm_doc, None)), \
+                mock.patch.object(inspect_candidate, "http_post_json", return_value=({"vulns": []}, None)):
+            rep_ok = inspect_candidate.inspect_npm_package(
+                "@acme/pg-mcp", "1.2.3", "https://github.com/acme/pg-mcp", timeout_sec=5
+            )
+        self.assertTrue(rep_ok["eligible_for_reuse"])
+        self.assertTrue(rep_ok["version_pinned"])
+        self.assertTrue(rep_ok["repo_matches_expected"])
+        self.assertEqual(rep_ok["security"]["signal"], "pass")
+
+        # 3. npm package: unpinned + repo mismatch + OSV vuln -> BLOCKER
+        osv_hit = {
+            "vulns": [
+                {
+                    "id": "GHSA-1234-5678-90ab",
+                    "summary": "SQL injection in query helper",
+                    "database_specific": {"severity": "HIGH"},
+                }
+            ]
+        }
+        with mock.patch.object(inspect_candidate, "http_get_json", return_value=(npm_doc, None)), \
+                mock.patch.object(inspect_candidate, "http_post_json", return_value=(osv_hit, None)):
+            rep_bad = inspect_candidate.inspect_npm_package(
+                "@acme/pg-mcp", None, "other-org/expected-repo", timeout_sec=5
+            )
+        self.assertFalse(rep_bad["eligible_for_reuse"])
+        self.assertFalse(rep_bad["version_pinned"])
+        self.assertFalse(rep_bad["repo_matches_expected"])
+        self.assertEqual(rep_bad["security"]["signal"], "blocker")
+        joined_npm = "\n".join(rep_bad["security"]["red_flags"])
+        self.assertIn("not pinned", joined_npm)
+        self.assertIn("does not match expected", joined_npm)
+        self.assertIn("GHSA-1234-5678-90ab", joined_npm)
+
+        # 4. npm package: OSV failure fails closed (`unknown`, not eligible)
+        with mock.patch.object(inspect_candidate, "http_get_json", return_value=(npm_doc, None)), \
+                mock.patch.object(inspect_candidate, "http_post_json", return_value=(None, "HTTP 503: Unavailable")):
+            rep_unk = inspect_candidate.inspect_npm_package(
+                "@acme/pg-mcp", "1.2.3", None, timeout_sec=5
+            )
+        self.assertFalse(rep_unk["eligible_for_reuse"])
+        self.assertEqual(rep_unk["security"]["signal"], "unknown")
+
+        # 5. PyPI package: ignores `extra ==` deps, verifies repo & OSV
+        pypi_doc = {
+            "info": {
+                "name": "pg-mcp",
+                "version": "0.4.1",
+                "summary": "Python Postgres MCP",
+                "license_expression": "Apache-2.0",
+                "project_urls": {"Repository": "https://github.com/acme/pg-mcp"},
+                "requires_dist": [
+                    "psycopg>=3.1",
+                    "httpx>=0.27",
+                    "pytest>=8.0; extra == 'dev'",
+                ],
+            },
+            "urls": [{"upload_time_iso_8601": "2026-11-15T10:00:00Z"}],
+        }
+        with mock.patch.object(inspect_candidate, "http_get_json", return_value=(pypi_doc, None)), \
+                mock.patch.object(inspect_candidate, "http_post_json", return_value=({"vulns": []}, None)):
+            pypi_rep = inspect_candidate.inspect_pypi_package(
+                "pg-mcp", "0.4.1", "acme/pg-mcp", timeout_sec=5
+            )
+        self.assertTrue(pypi_rep["eligible_for_reuse"])
+        self.assertEqual(pypi_rep["footprint"]["direct_dependencies"], 2)
+        self.assertTrue(pypi_rep["repo_matches_expected"])
+
+        # 6. Official MCP Registry entry audits backing npm package and checks repo ownership
+        mcp_doc = {
+            "servers": [
+                {
+                    "server": {
+                        "name": "io.github.acme/postgres-mcp",
+                        "description": "Postgres MCP server",
+                        "version": "1.2.3",
+                        "repository": {"url": "https://github.com/acme/pg-mcp"},
+                        "packages": [
+                            {
+                                "registryType": "npm",
+                                "identifier": "@acme/pg-mcp",
+                                "version": "1.2.3",
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+
+        def fake_mcp_get(url: str, timeout_sec: int, headers=None):
+            if "registry.modelcontextprotocol.io" in url:
+                return mcp_doc, None
+            if "registry.npmjs.org" in url:
+                return npm_doc, None
+            return None, "HTTP 404: Not Found"
+
+        with mock.patch.object(inspect_candidate, "http_get_json", side_effect=fake_mcp_get), \
+                mock.patch.object(inspect_candidate, "http_post_json", return_value=({"vulns": []}, None)):
+            mcp_rep = inspect_candidate.inspect_mcp_server(
+                "io.github.acme/postgres-mcp", "acme/pg-mcp", timeout_sec=5
+            )
+        self.assertTrue(mcp_rep["eligible_for_reuse"])
+        self.assertEqual(mcp_rep["source"], "mcp-registry")
+        self.assertEqual(mcp_rep["audited_packages"], ["npm:@acme/pg-mcp@1.2.3"])
+        self.assertTrue(mcp_rep["repo_matches_expected"])
+
 
 if __name__ == "__main__":
     unittest.main()

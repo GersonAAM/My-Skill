@@ -186,6 +186,11 @@ python3 skills/reuse-guard/scripts/search_external.py --query "mcp postgres" --f
 ```bash
 # Static check of SPDX license, pushedAt age, dependency count, and install-hook red flags
 python3 skills/reuse-guard/scripts/inspect_candidate.py --target "modelcontextprotocol/servers" --format markdown
+
+# Audit npm, PyPI, or official MCP Registry packages (repo ownership, version pin, OSV.dev CVEs)
+python3 skills/reuse-guard/scripts/inspect_candidate.py --target "npm:@modelcontextprotocol/server-postgres@0.6.2" --expected-repo "modelcontextprotocol/servers" --format markdown
+python3 skills/reuse-guard/scripts/inspect_candidate.py --target "pypi:fastmcp==0.4.1" --format markdown
+python3 skills/reuse-guard/scripts/inspect_candidate.py --target "mcp:io.github.acme/postgres-mcp" --format markdown
 ```
 
 ### 4. Register, Audit, Sync, or Prune Tools (`register_tool.py`)

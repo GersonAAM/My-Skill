@@ -60,8 +60,10 @@ Under the hood (zero auto-installs, concurrent lookups):
 Audit shortlisted external candidates before recommending `REUSE` or `FORK` using [scripts/inspect_candidate.py](./scripts/inspect_candidate.py) and [references/decision-matrix.md](./references/decision-matrix.md):
 
 ```bash
-python3 "<SKILL_DIR>/scripts/inspect_candidate.py" --target "<owner/repo>" --format markdown
+python3 "<SKILL_DIR>/scripts/inspect_candidate.py" --target "<owner/repo|npm:pkg@ver|pypi:pkg==ver|mcp:name>" --format markdown
 ```
+
+Pass `--expected-repo <owner/repo>` when auditing `npm:`, `pypi:`, or `mcp:` targets to verify repository ownership; OSV.dev is queried for known vulnerabilities on pinned package versions.
 
 ### Security Gate (Mandatory)
 

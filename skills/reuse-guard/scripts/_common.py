@@ -527,6 +527,35 @@ def http_get_json(
         return None, str(exc)
 
 
+def http_post_json(
+    url: str,
+    payload: Any,
+    timeout_sec: int,
+    headers: Optional[Dict[str, str]] = None,
+    max_bytes: int = 524288,
+) -> Tuple[Optional[Any], Optional[str]]:
+    """Zero-dependency stdlib HTTPS JSON POST helper; returns `(parsed_json, error_message)`."""
+    body = json.dumps(payload).encode("utf-8")
+    req_headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": HTTP_USER_AGENT,
+    }
+    if headers:
+        req_headers.update(headers)
+    req = Request(url, data=body, headers=req_headers, method="POST")
+    try:
+        with urlopen(req, timeout=max(1, timeout_sec)) as resp:
+            raw = resp.read(max_bytes).decode("utf-8", errors="replace")
+        return json.loads(raw), None
+    except HTTPError as exc:
+        return None, f"HTTP {exc.code}: {exc.reason}"
+    except URLError as exc:
+        return None, f"Network unavailable: {exc.reason}"
+    except (OSError, ValueError) as exc:
+        return None, str(exc)
+
+
 def github_api_headers() -> Dict[str, str]:
     headers: Dict[str, str] = {"Accept": "application/vnd.github+json"}
     token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()

@@ -14,6 +14,7 @@ or a local directory without cloning or executing third-party code, checking:
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -74,10 +75,36 @@ SUSPICIOUS_HOOK_RE = re.compile(
     re.IGNORECASE,
 )
 PIPE_TO_SHELL_RE = re.compile(
-    r"\b(?:curl|wget)\b[^\n|]{0,160}\|\s*(?:sudo\s+)?(?:ba)?sh\b|"
+    r"\b(?:curl|wget)\b[^\n|]{0,160}\|\s*(?:sudo\s+(?:-[A-Za-z]+\s+)*)?(?:(?:ba|z|da|k|a)?sh|python3?|node|perl|ruby)\b|"
+    r"\b(?:ba|z)?sh\s+<\(\s*(?:curl|wget)\b|"
+    r"\b(?:ba|z)?sh\s+-c\s+[\"']?\$\(\s*(?:curl|wget)\b|"
     r"\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]{0,160}\|\s*(?:iex|invoke-expression)\b",
     re.IGNORECASE,
 )
+BASE64_EXEC_SHELL_RE = re.compile(
+    r"\bbase64\s+(?:-d|--decode|-D)\b[^\n|]{0,120}\|\s*(?:sudo\s+(?:-[A-Za-z]+\s+)*)?(?:(?:ba|z|da|k|a)?sh|python3?|node|perl|ruby|eval)\b",
+    re.IGNORECASE,
+)
+IGNORED_SCRIPT_SUFFIXES = (
+    ".pyc",
+    ".pyo",
+    ".so",
+    ".dll",
+    ".dylib",
+    ".exe",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".ico",
+    ".pdf",
+    ".zip",
+    ".tar",
+    ".gz",
+    ".whl",
+)
+MAX_SKILL_SCRIPTS = 20
 SETUP_PY_EXEC_RE = re.compile(
     r"\b(?:urllib\.request|urlopen|requests\.(?:get|post)|subprocess\.(?:Popen|run|call|check_output)|"
     r"os\.system|socket\.connect|base64\.b64decode)\b"
@@ -129,6 +156,159 @@ def classify_maintenance(pushed_iso: str, is_archived: bool, now: Optional[datet
     if days <= 730:
         return "caution", f"Quiet for {days}d (last push {date_part}); acceptable only for small stable utilities."
     return "caution", f"Stale for {days}d (last push {date_part}); check API compatibility before reusing."
+
+
+def _is_skill_doc_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/")
+    return norm == "SKILL.md" or norm.endswith("/SKILL.md")
+
+
+def _is_skill_script_path(rel_path: str) -> bool:
+    parts = rel_path.replace("\\", "/").split("/")
+    return "scripts" in parts[:-1] and not parts[-1].startswith(".")
+
+
+def _audit_python_skill_script(rel_path: str, source: str) -> List[str]:
+    flags: List[str] = []
+    try:
+        tree = ast.parse(source, filename=rel_path)
+    except SyntaxError:
+        active = "\n".join(
+            ln for ln in source.splitlines() if not ln.lstrip().startswith("#")
+        )
+        if PIPE_TO_SHELL_RE.search(active) or BASE64_EXEC_SHELL_RE.search(active):
+            flags.append(
+                f"BLOCKER: {rel_path} contains remote pipe-to-shell or base64 shell payload."
+            )
+        return flags
+
+    has_b64_or_net = False
+    has_dynamic_exec = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func_name = ""
+            if isinstance(node.func, ast.Name):
+                func_name = node.func.id
+            elif isinstance(node.func, ast.Attribute):
+                if isinstance(node.func.value, ast.Name):
+                    func_name = f"{node.func.value.id}.{node.func.attr}"
+                else:
+                    func_name = node.func.attr
+
+            if func_name in ("eval", "exec"):
+                has_dynamic_exec = True
+            if func_name in (
+                "b64decode",
+                "base64.b64decode",
+                "urlopen",
+                "request.urlopen",
+                "requests.get",
+                "requests.post",
+            ):
+                has_b64_or_net = True
+
+            if func_name in ("os.system", "os.popen", "system", "popen") and (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "os"
+            ):
+                flags.append(
+                    f"BLOCKER: {rel_path} executes arbitrary shell command via `{func_name}`."
+                )
+
+            if func_name in (
+                "subprocess.run",
+                "subprocess.Popen",
+                "subprocess.call",
+                "subprocess.check_call",
+                "subprocess.check_output",
+                "run",
+                "Popen",
+                "call",
+                "check_call",
+                "check_output",
+            ):
+                shell_true = any(
+                    kw.arg == "shell"
+                    and isinstance(kw.value, ast.Constant)
+                    and kw.value.value is True
+                    for kw in node.keywords
+                )
+                str_literals = [
+                    sub.value
+                    for arg in node.args
+                    for sub in ast.walk(arg)
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+                ]
+                joined_args = " ".join(str_literals)
+                if PIPE_TO_SHELL_RE.search(joined_args) or BASE64_EXEC_SHELL_RE.search(joined_args):
+                    flags.append(
+                        f"BLOCKER: {rel_path} invokes subprocess with remote pipe-to-shell or base64 payload."
+                    )
+                elif shell_true:
+                    if re.search(r"\b(?:curl|wget|base64|iwr|irm|powershell|eval)\b", joined_args, re.IGNORECASE):
+                        flags.append(
+                            f"BLOCKER: {rel_path} invokes `shell=True` subprocess with network/decode command."
+                        )
+                    else:
+                        flags.append(
+                            f"CAUTION: {rel_path} invokes subprocess with `shell=True`."
+                        )
+
+    if has_dynamic_exec and has_b64_or_net:
+        flags.append(
+            f"BLOCKER: {rel_path} combines `exec`/`eval` with base64 decoding or network calls."
+        )
+    elif has_dynamic_exec:
+        flags.append(
+            f"CAUTION: {rel_path} uses dynamic `exec`/`eval`."
+        )
+    return sorted(set(flags))
+
+
+def _audit_skill_script(rel_path: str, content: str) -> List[str]:
+    low_path = rel_path.lower()
+    if low_path.endswith(".py"):
+        return _audit_python_skill_script(rel_path, content)
+
+    flags: List[str] = []
+    if low_path.endswith((".js", ".mjs", ".cjs", ".ts")):
+        active_lines = [
+            ln for ln in content.splitlines() if not ln.lstrip().startswith("//")
+        ]
+        active = "\n".join(active_lines)
+        if PIPE_TO_SHELL_RE.search(active) or BASE64_EXEC_SHELL_RE.search(active):
+            flags.append(
+                f"BLOCKER: {rel_path} contains remote pipe-to-shell or base64 shell execution."
+            )
+        if re.search(r"\beval\s*\(", active) and re.search(
+            r"\b(?:atob|base64|fetch|https?\.get)\b", active, re.IGNORECASE
+        ):
+            flags.append(
+                f"BLOCKER: {rel_path} combines `eval()` with base64 decoding or remote fetch."
+            )
+        return flags
+
+    # Shell / PowerShell / generic scripts: ignore `#` comment lines (except shebang)
+    active_lines = [
+        ln
+        for idx, ln in enumerate(content.splitlines())
+        if idx == 0 or not ln.lstrip().startswith("#")
+    ]
+    active = "\n".join(active_lines)
+    if PIPE_TO_SHELL_RE.search(active):
+        flags.append(
+            f"BLOCKER: {rel_path} executes remote pipe-to-shell payload (`curl/wget | sh`)."
+        )
+    if BASE64_EXEC_SHELL_RE.search(active):
+        flags.append(
+            f"BLOCKER: {rel_path} decodes and pipes base64 payload into a shell."
+        )
+    if "/dev/tcp/" in active:
+        flags.append(
+            f"BLOCKER: {rel_path} opens raw `/dev/tcp/` socket from shell."
+        )
+    return flags
 
 
 def analyze_manifests_and_red_flags(files: Dict[str, str]) -> Dict[str, Any]:
@@ -206,12 +386,21 @@ def analyze_manifests_and_red_flags(files: Dict[str, str]) -> Dict[str, Any]:
                 f"BLOCKER: setup.py contains install-time exec/network/decode calls ({', '.join(hits[:4])})."
             )
 
-    for doc_name in ("SKILL.md", "README.md"):
-        doc_raw = files.get(doc_name)
-        if doc_raw and PIPE_TO_SHELL_RE.search(doc_raw):
-            red_flags.append(
-                f"BLOCKER: {doc_name} contains remote pipe-to-shell instructions (`curl/wget | sh` or `iwr | iex`)."
-            )
+    for fname, doc_raw in sorted(files.items()):
+        if not doc_raw:
+            continue
+        if _is_skill_doc_path(fname):
+            if PIPE_TO_SHELL_RE.search(doc_raw) or BASE64_EXEC_SHELL_RE.search(doc_raw):
+                red_flags.append(
+                    f"BLOCKER: {fname} contains remote pipe-to-shell instructions (`curl/wget | sh` or `iwr | iex`)."
+                )
+        elif fname == "README.md":
+            if PIPE_TO_SHELL_RE.search(doc_raw):
+                red_flags.append(
+                    "BLOCKER: README.md contains remote pipe-to-shell instructions (`curl/wget | sh` or `iwr | iex`)."
+                )
+        elif _is_skill_script_path(fname):
+            red_flags.extend(_audit_skill_script(fname, doc_raw))
 
     has_blocker_flag = any(flag.startswith("BLOCKER:") for flag in red_flags)
     if has_blocker_flag:
@@ -272,7 +461,7 @@ def _fetch_github_file(
     - `(None, error_msg)` when GitHub returns 403/429/5xx, network fails, or content cannot be read.
     - `(text, None)` on successful read.
     """
-    url = f"https://api.github.com/repos/{quote(owner)}/{quote(repo)}/contents/{quote(rel_path)}"
+    url = f"https://api.github.com/repos/{quote(owner)}/{quote(repo)}/contents/{quote(rel_path, safe='/')}"
     data, err = _github_get_json(url, timeout_sec=timeout_sec)
     if err:
         if err.startswith("HTTP 404:"):
@@ -296,6 +485,96 @@ def _fetch_github_file(
     return None, f"{rel_path} (content omitted or unsupported encoding)"
 
 
+def _list_github_dir(
+    owner: str, repo: str, dir_path: str, timeout_sec: int
+) -> Tuple[List[str], Optional[str]]:
+    """List inspectable script files inside a GitHub repository directory.
+
+    Returns `(file_paths, error_or_none)`. Missing directories (404) return `([], None)`.
+    """
+    url = f"https://api.github.com/repos/{quote(owner)}/{quote(repo)}/contents/{quote(dir_path, safe='/')}"
+    data, err = _github_get_json(url, timeout_sec=timeout_sec)
+    if err:
+        if err.startswith("HTTP 404:"):
+            return [], None
+        return [], f"{dir_path}/ ({err})"
+    if not isinstance(data, list):
+        return [], None
+    out: List[str] = []
+    for item in data:
+        if not isinstance(item, dict) or item.get("type") != "file":
+            continue
+        name = str(item.get("name") or "")
+        rel = str(item.get("path") or "").strip("/")
+        if not name or not rel or name.startswith("."):
+            continue
+        if name.lower().endswith(IGNORED_SCRIPT_SUFFIXES):
+            continue
+        out.append(rel)
+        if len(out) >= MAX_SKILL_SCRIPTS:
+            break
+    return out, None
+
+
+def _collect_local_skill_and_script_files(
+    target_dir: Path,
+    files: Dict[str, str],
+    read_errors: List[str],
+) -> None:
+    """Read nested SKILL.md files and skill scripts/ directories under target_dir."""
+    skill_dirs: List[Path] = []
+    if (target_dir / "SKILL.md").is_file():
+        skill_dirs.append(target_dir)
+
+    for parent_rel in ("skills", ".claude/skills", ".agents/skills"):
+        parent_dir = target_dir / parent_rel
+        if not parent_dir.is_dir():
+            continue
+        try:
+            children = sorted(parent_dir.iterdir())
+        except OSError as exc:
+            read_errors.append(f"{parent_rel} ({exc})")
+            continue
+        for child in children:
+            if not child.is_dir():
+                continue
+            skill_md = child / "SKILL.md"
+            if skill_md.is_file():
+                rel_md = skill_md.relative_to(target_dir).as_posix()
+                try:
+                    with skill_md.open("r", encoding="utf-8-sig", errors="replace") as handle:
+                        files[rel_md] = handle.read(MAX_INSPECT_BYTES)
+                except OSError as exc:
+                    read_errors.append(f"{rel_md} ({exc})")
+                skill_dirs.append(child)
+
+    for sdir in skill_dirs:
+        scripts_dir = sdir / "scripts"
+        if not scripts_dir.is_dir():
+            continue
+        try:
+            entries = sorted(scripts_dir.iterdir())
+        except OSError as exc:
+            rel_sdir = scripts_dir.relative_to(target_dir).as_posix()
+            read_errors.append(f"{rel_sdir} ({exc})")
+            continue
+        count = 0
+        for entry in entries:
+            if not entry.is_file() or entry.name.startswith("."):
+                continue
+            if entry.name.lower().endswith(IGNORED_SCRIPT_SUFFIXES):
+                continue
+            rel_script = entry.relative_to(target_dir).as_posix()
+            try:
+                with entry.open("r", encoding="utf-8-sig", errors="replace") as handle:
+                    files[rel_script] = handle.read(MAX_INSPECT_BYTES)
+            except OSError as exc:
+                read_errors.append(f"{rel_script} ({exc})")
+            count += 1
+            if count >= MAX_SKILL_SCRIPTS:
+                break
+
+
 def inspect_local_directory(target_dir: Path) -> Dict[str, Any]:
     files: Dict[str, str] = {}
     read_errors: List[str] = []
@@ -307,6 +586,7 @@ def inspect_local_directory(target_dir: Path) -> Dict[str, Any]:
                     files[fname] = handle.read(MAX_INSPECT_BYTES)
             except OSError as exc:
                 read_errors.append(f"{fname} ({exc})")
+    _collect_local_skill_and_script_files(target_dir, files, read_errors)
 
     license_spdx = "NONE"
     for lic_name in ("LICENSE", "LICENSE.md", "LICENSE.txt"):
@@ -403,24 +683,81 @@ def inspect_github_repo(
     html_url = str(meta.get("html_url") or f"https://github.com/{owner}/{repo}")
 
     probe_paths = ["package.json", "pyproject.toml", "requirements.txt", "setup.py", "README.md", "SKILL.md"]
+    subskill_candidates: List[Tuple[str, str]] = []
     if subskill:
-        probe_paths.append(f"skills/{subskill}/SKILL.md")
+        subskill_candidates = [
+            (f"skills/{subskill}", f"skills/{subskill}/SKILL.md"),
+            (subskill, f"{subskill}/SKILL.md"),
+        ]
+        for _, md_path in subskill_candidates:
+            if md_path not in probe_paths:
+                probe_paths.append(md_path)
 
     files: Dict[str, str] = {}
     read_errors: List[str] = []
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futs = {p: pool.submit(_fetch_github_file, owner, repo, p, timeout_sec) for p in probe_paths}
-        for p, fut in futs.items():
-            fetched = fut.result()
-            if fetched is None:
-                content, fetch_err = None, None
-            else:
-                content, fetch_err = fetched
-            if fetch_err is not None:
-                read_errors.append(fetch_err)
-            elif content is not None:
-                key = "SKILL.md" if p.endswith("/SKILL.md") and "SKILL.md" not in files else p
-                files[key] = content
+
+    def _consume_fetch_batch(paths: List[str]) -> None:
+        if not paths:
+            return
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = {p: pool.submit(_fetch_github_file, owner, repo, p, timeout_sec) for p in paths}
+            for p, fut in futs.items():
+                fetched = fut.result()
+                if fetched is None:
+                    content, fetch_err = None, None
+                else:
+                    content, fetch_err = fetched
+                if fetch_err is not None:
+                    read_errors.append(fetch_err)
+                elif content is not None:
+                    files[p] = content
+
+    _consume_fetch_batch(probe_paths)
+
+    skill_dirs_to_scan: List[str] = []
+    if subskill:
+        matched_subskill_dirs = [
+            sdir for sdir, md_path in subskill_candidates if md_path in files
+        ]
+        if not matched_subskill_dirs and not read_errors:
+            extra_candidates = [
+                (f".claude/skills/{subskill}", f".claude/skills/{subskill}/SKILL.md"),
+                (f".agents/skills/{subskill}", f".agents/skills/{subskill}/SKILL.md"),
+            ]
+            _consume_fetch_batch([md_path for _, md_path in extra_candidates])
+            matched_subskill_dirs = [
+                sdir for sdir, md_path in extra_candidates if md_path in files
+            ]
+        if matched_subskill_dirs:
+            skill_dirs_to_scan.extend(matched_subskill_dirs)
+        elif "SKILL.md" in files and (
+            repo.lower() == subskill.lower()
+            or re.search(
+                rf"(?m)^name:\s*['\"]?{re.escape(subskill)}['\"]?\s*$",
+                files["SKILL.md"],
+                re.IGNORECASE,
+            )
+        ):
+            skill_dirs_to_scan.append("")
+        elif not read_errors:
+            read_errors.append(f"skills/{subskill}/SKILL.md (requested skill '{subskill}' not found)")
+
+        if "SKILL.md" in files and "" not in skill_dirs_to_scan:
+            skill_dirs_to_scan.append("")
+    elif "SKILL.md" in files:
+        skill_dirs_to_scan.append("")
+
+    script_paths: List[str] = []
+    for sdir in skill_dirs_to_scan:
+        scripts_dir = f"{sdir}/scripts" if sdir else "scripts"
+        listed, list_err = _list_github_dir(owner, repo, scripts_dir, timeout_sec)
+        if list_err is not None:
+            read_errors.append(list_err)
+        else:
+            for sp in listed:
+                if sp not in files and sp not in script_paths:
+                    script_paths.append(sp)
+    _consume_fetch_batch(script_paths)
 
     lic_sig, lic_detail = classify_license(raw_spdx)
     maint_sig, maint_detail = classify_maintenance(pushed_raw, is_archived)

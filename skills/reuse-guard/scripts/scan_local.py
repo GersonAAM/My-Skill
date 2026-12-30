@@ -646,7 +646,11 @@ def load_registered_tools(
 
     tools_dir = registry_file.parent / "tools"
     if tools_dir.is_dir():
-        known_names = {dedupe_key(item["name"]) for item in items}
+        known_names = {
+            dedupe_key(item["name"])
+            for item in items
+            if item.get("exists") is not False
+        }
         for child_name, child, _ in _sorted_subdirs(tools_dir):
             if child_name.startswith(".") or dedupe_key(child_name) in known_names:
                 continue
@@ -2259,13 +2263,21 @@ SOURCE_PRIORITY: Dict[str, int] = {
 }
 
 
+def _entry_dedupe_rank(entry: Mapping[str, Any]) -> Tuple[int, int]:
+    """Rank entries for deduplication: live paths beat broken (`exists: False`) paths first."""
+    missing_penalty = 1 if entry.get("exists") is False else 0
+    source_rank = SOURCE_PRIORITY.get(str(entry.get("source", "")), 9)
+    return (missing_penalty, source_rank)
+
+
 def deduplicate_tools(
     entries: Iterable[Dict[str, Any]],
     include_self: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Merge duplicate discoveries, preferring explicit registry & project-scoped entries.
+    """Merge duplicate discoveries, preferring live paths and explicit registry/project entries.
 
     Identity is separator-insensitive, so `yt-transcript` and `yt_transcript` merge.
+    An entry with `exists: False` loses priority to any live discovery of the same tool.
     """
     merged: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for item in entries:
@@ -2281,13 +2293,13 @@ def deduplicate_tools(
             merged[key] = dict(item)
         else:
             existing = merged[key]
-            existing_prio = SOURCE_PRIORITY.get(str(existing.get("source", "")), 9)
-            incoming_prio = SOURCE_PRIORITY.get(str(item.get("source", "")), 9)
+            existing_rank = _entry_dedupe_rank(existing)
+            incoming_rank = _entry_dedupe_rank(item)
             combined_tags = sorted(
                 (set(existing.get("tags", [])) | set(item.get("tags", [])))
                 - MCP_NOISE_TOKENS
             )
-            if incoming_prio < existing_prio:
+            if incoming_rank < existing_rank:
                 replacement = dict(item)
                 replacement["tags"] = combined_tags
                 merged[key] = replacement
@@ -2295,7 +2307,8 @@ def deduplicate_tools(
                 existing["tags"] = combined_tags
                 if (
                     len(item.get("summary", "")) > len(existing.get("summary", ""))
-                    and existing_prio > 2
+                    and existing_rank[1] > 2
+                    and incoming_rank[0] <= existing_rank[0]
                 ):
                     existing["summary"] = item["summary"]
     return list(merged.values())

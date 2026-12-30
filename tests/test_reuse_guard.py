@@ -2126,6 +2126,38 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         )
         self.assertNotIn("user-global-mcp", {e["name"] for e in active_reg})
 
+    def test_broken_registry_entry_loses_priority_to_working_installed_skill(self) -> None:
+        # Broken path in tools.json must NOT shadow a live installed skill of the same name
+        register_tool.upsert_tool(
+            self.registry_file,
+            name="pdf-reader",
+            kind="skill",
+            path=str(self.base / "deleted-folder" / "SKILL.md"),
+            summary="Stale broken entry",
+            tags="pdf,stale",
+        )
+        live_skills_root = self.base / "live-skills"
+        live_skill_file = live_skills_root / "pdf-reader" / "SKILL.md"
+        live_skill_file.parent.mkdir(parents=True)
+        live_skill_file.write_text(
+            "---\nname: pdf-reader\ndescription: Live working PDF skill\ntags: [ocr]\n---\n",
+            encoding="utf-8",
+        )
+
+        res = self._scan(
+            "--query", "pdf reader",
+            "--registry", str(self.registry_file),
+            "--no-default-paths",
+            "--extra-path", str(live_skills_root),
+        )
+        self.assertEqual(len(res["matches"]), 1)
+        winner = res["matches"][0]
+        self.assertEqual(Path(winner["path"]), live_skill_file.resolve())
+        self.assertNotEqual(winner["source"], "registry")
+        self.assertNotIn("exists", winner)
+        self.assertIn("ocr", winner["tags"])
+        self.assertIn("stale", winner["tags"])
+
 
 if __name__ == "__main__":
     unittest.main()

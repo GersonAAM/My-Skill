@@ -624,15 +624,27 @@ def import_discovered_tools(
     project_dir: Optional[str] = None,
     kind_filter: Optional[str] = None,
     dry_run: bool = False,
+    include_project: bool = False,
 ) -> Dict[str, Any]:
-    """Bootstrap tools.json from local unregistered tools, user skills, and user MCP configs."""
+    """Bootstrap tools.json from local unregistered tools, user skills, and user MCP configs.
+
+    Project-scoped MCP configs and workspace skills (`project-mcp`, `project-skill`) are
+    excluded by default so ephemeral repo configs do not pollute global tools.json.
+    """
     import scan_local as _scan_local
 
     proj = abs_path(project_dir or os.getcwd())
     raw_entries = _scan_local.load_registered_tools(registry_path)
-    raw_entries.extend(_scan_local.scan_default_targets(proj, Path.home()))
-    raw_entries.extend(_scan_local.collect_custom_paths([], project_dir=proj))
-    catalog = _scan_local.deduplicate_tools(raw_entries, include_self=False)
+    discovered_entries = _scan_local.scan_default_targets(proj, Path.home())
+    discovered_entries.extend(_scan_local.collect_custom_paths([], project_dir=proj))
+    excluded_sources = {"registry", "builtin-skill"}
+    if not include_project:
+        excluded_sources.update({"project-mcp", "project-skill"})
+    filtered_entries = [
+        e for e in (raw_entries + discovered_entries)
+        if str(e.get("source", "")) not in ({"builtin-skill"} if include_project else {"builtin-skill", "project-mcp", "project-skill"})
+    ]
+    catalog = _scan_local.deduplicate_tools(filtered_entries, include_self=False)
 
     existing_doc = load_registry(registry_path)
     existing_slugs = {safe_slug(str(t.get("name", ""))) for t in existing_doc["tools"]}
@@ -640,7 +652,7 @@ def import_discovered_tools(
 
     for item in catalog:
         src = str(item.get("source", ""))
-        if src in ("registry", "builtin-skill"):
+        if src in excluded_sources:
             continue
         kind = str(item.get("kind", "script")).strip()
         if kind not in VALID_KINDS or (kind_filter and kind != kind_filter):
@@ -794,6 +806,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Bootstrap tools.json by importing discovered local MCPs, user skills, and tools/* dirs",
     )
     parser.add_argument(
+        "--include-project",
+        action="store_true",
+        help="Include project-scoped MCPs/skills when running --import-discovered (excluded by default)",
+    )
+    parser.add_argument(
         "--project-dir",
         default=None,
         help="Workspace directory for --import-discovered (defaults to CWD)",
@@ -841,6 +858,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 project_dir=args.project_dir,
                 kind_filter=args.kind,
                 dry_run=args.dry_run,
+                include_project=args.include_project,
             )
             print(json.dumps(result, ensure_ascii=False))
             return 0

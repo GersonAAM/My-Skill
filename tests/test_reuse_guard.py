@@ -2074,6 +2074,58 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
             self.assertTrue(res.get("warnings"), unsearchable_q)
         self.assertEqual(scan_local.score_tool([], {"name": "pg-helper"}), 0.0)
 
+    def test_import_discovered_skips_project_mcps_and_rechecks_disabled_mcp_configs(self) -> None:
+        fake_home = self.base / "home"
+        proj = self.base / "proj"
+        proj.mkdir(parents=True)
+        fake_home.mkdir(parents=True)
+
+        # Project .mcp.json has `ephemeral-proj-mcp`; user ~/.claude.json has `user-global-mcp`
+        (proj / ".mcp.json").write_text(
+            json.dumps(
+                {"mcpServers": {"ephemeral-proj-mcp": {"command": "npx", "args": ["proj-mcp"]}}}
+            ),
+            encoding="utf-8",
+        )
+        claude_json = fake_home / ".claude.json"
+        claude_json.write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "user-global-mcp": {"command": "npx", "args": ["user-mcp"]}
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with mock.patch.object(Path, "home", return_value=fake_home):
+            imp = register_tool.import_discovered_tools(
+                self.registry_file, project_dir=str(proj)
+            )
+        self.assertIn("user-global-mcp", imp["imported"])
+        self.assertNotIn("ephemeral-proj-mcp", imp["imported"])
+
+        # Now disable `user-global-mcp` in ~/.claude.json -> scan_local must no longer report it active
+        claude_json.write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "user-global-mcp": {
+                            "command": "npx",
+                            "args": ["user-mcp"],
+                            "disabled": True,
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        active_reg = scan_local.load_registered_tools(
+            self.registry_file, project_dir=proj, home_dir=fake_home
+        )
+        self.assertNotIn("user-global-mcp", {e["name"] for e in active_reg})
+
 
 if __name__ == "__main__":
     unittest.main()

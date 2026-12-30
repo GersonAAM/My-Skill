@@ -512,9 +512,60 @@ def _sorted_subdirs(directory: Path) -> List[Tuple[str, Path, bool]]:
     return found
 
 
+_MCP_CONFIG_DOC_KEYS = (
+    "mcpServers",
+    "servers",
+    "context_servers",
+    "mcp",
+    "projects",
+    "disabledMcpServers",
+    "disabledMcpjsonServers",
+)
+
+
+def _is_registered_mcp_still_active_in_config(
+    tool_name: str,
+    config_file: Path,
+    project_dir: Optional[Path],
+    home_dir: Optional[Path],
+) -> bool:
+    """When a registered MCP entry points to a `.json`/`.jsonc`/`.toml` MCP config file,
+    verify that the server is still present and enabled in that config.
+    """
+    suffix = config_file.suffix.lower()
+    target_key = dedupe_key(tool_name)
+    if suffix == ".toml":
+        active_entries = extract_mcp_entries_from_toml(config_file, "user-mcp")
+        return any(dedupe_key(e["name"]) == target_key for e in active_entries)
+
+    if suffix in (".json", ".jsonc"):
+        doc = _read_json(config_file)
+        if not isinstance(doc, dict):
+            return True
+        if not any(k in doc for k in _MCP_CONFIG_DOC_KEYS):
+            # Not an MCP config file (e.g. a package.json manifest) -> treat as active
+            return True
+        active_entries = extract_mcp_entries_from_data(
+            doc, config_file, "user-mcp", project_dir=project_dir
+        )
+        if home_dir is not None or project_dir is not None:
+            dis_all, dis_mcpjson = _load_claude_disabled_mcps(home_dir, project_dir)
+            if dis_all or dis_mcpjson:
+                active_entries = [
+                    e
+                    for e in active_entries
+                    if not _is_entry_disabled_by_claude_lists(e, dis_all, dis_mcpjson)
+                ]
+        return any(dedupe_key(e["name"]) == target_key for e in active_entries)
+
+    return True
+
+
 def load_registered_tools(
     registry_file: Path,
     data: Optional[Dict[str, Any]] = None,
+    project_dir: Optional[Path] = None,
+    home_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """Load persistent tools.json (raising RegistryCorruptError if invalid) + tools/* dirs.
 
@@ -540,7 +591,19 @@ def load_registered_tools(
                     raw_path = "[redacted-secret-path]"
             elif raw_path and not is_external_ref(raw_path):
                 raw_path = expand_portable_path(raw_path, registry_file)
-                path_exists = Path(raw_path).exists()
+                path_obj = Path(raw_path)
+                path_exists = path_obj.exists()
+                entry_kind_check = str(entry.get("kind", "script")).strip().lower()
+                if (
+                    path_exists
+                    and entry_kind_check == "mcp"
+                    and path_obj.is_file()
+                    and path_obj.suffix.lower() in (".json", ".jsonc", ".toml")
+                    and not _is_registered_mcp_still_active_in_config(
+                        name, path_obj, project_dir=project_dir, home_dir=home_dir
+                    )
+                ):
+                    continue
             raw_summary = str(entry.get("summary", "")).strip()
             if raw_summary and find_secret_like(raw_summary):
                 raw_summary = "[redacted-secret-summary]"
@@ -2621,7 +2684,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     warnings: List[str] = []
 
     try:
-        raw_entries.extend(load_registered_tools(registry_file))
+        raw_entries.extend(
+            load_registered_tools(
+                registry_file, project_dir=project_dir, home_dir=Path.home()
+            )
+        )
     except RegistryCorruptError as exc:
         if not args.allow_corrupt_registry:
             return _registry_error_exit(exc, args.format)

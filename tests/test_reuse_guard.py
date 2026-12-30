@@ -2529,6 +2529,51 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         )
         self.assertEqual(len(limited_res["matches"]), 2)
 
+    def test_claude_config_dir_and_codex_home_resolve_discovery_files(self) -> None:
+        fake_home = self.base / "home"
+        proj = self.base / "proj"
+        custom_claude = self.base / "custom-claude-cfg"
+        custom_codex = self.base / "custom-codex-home"
+        proj.mkdir(parents=True)
+        fake_home.mkdir(parents=True)
+
+        (custom_claude / "skills" / "cc-env-skill").mkdir(parents=True)
+        (custom_claude / "skills" / "cc-env-skill" / "SKILL.md").write_text(
+            "---\nname: cc-env-skill\ndescription: Skill from CLAUDE_CONFIG_DIR\n---\n",
+            encoding="utf-8",
+        )
+        (custom_claude / ".claude.json").write_text(
+            json.dumps({"mcpServers": {"cc-env-mcp": {"command": "npx", "args": ["cc-mcp"]}}}),
+            encoding="utf-8",
+        )
+
+        (custom_codex / "skills" / "cx-env-skill").mkdir(parents=True)
+        (custom_codex / "skills" / "cx-env-skill" / "SKILL.md").write_text(
+            "---\nname: cx-env-skill\ndescription: Skill from CODEX_HOME\n---\n",
+            encoding="utf-8",
+        )
+        (custom_codex / "config.toml").write_text(
+            '[mcp_servers.cx-env-mcp]\ncommand = "uvx"\nargs = ["cx-mcp"]\n',
+            encoding="utf-8",
+        )
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CLAUDE_CONFIG_DIR": str(custom_claude),
+                "CODEX_HOME": str(custom_codex),
+            },
+            clear=False,
+        ):
+            found = scan_local.deduplicate_tools(
+                scan_local.scan_default_targets(proj, fake_home)
+            )
+        names = {e["name"] for e in found}
+        self.assertTrue(
+            {"cc-env-skill", "cc-env-mcp", "cx-env-skill", "cx-env-mcp"}.issubset(names),
+            names,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

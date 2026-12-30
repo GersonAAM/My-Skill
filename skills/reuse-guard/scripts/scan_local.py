@@ -1113,17 +1113,50 @@ def _collect_str_list(obj: Any) -> Set[str]:
     return {x.strip() for x in obj if isinstance(x, str) and x.strip()}
 
 
+def _resolve_claude_config_dir(
+    home_dir: Optional[Path],
+    environ: Optional[Mapping[str, str]] = None,
+) -> Optional[Path]:
+    env = os.environ if environ is None else environ
+    raw = env.get("CLAUDE_CONFIG_DIR", "").strip()
+    if raw:
+        return abs_path(raw)
+    if home_dir is not None:
+        return home_dir / ".claude"
+    return None
+
+
+def _resolve_codex_home_dir(
+    home_dir: Path,
+    environ: Optional[Mapping[str, str]] = None,
+) -> Path:
+    env = os.environ if environ is None else environ
+    raw = env.get("CODEX_HOME", "").strip()
+    if raw:
+        return abs_path(raw)
+    return home_dir / ".codex"
+
+
 def _load_claude_disabled_mcps(
     home_dir: Optional[Path],
     project_dir: Optional[Path],
+    environ: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Set[str], Set[str]]:
     """Collect `(disabledMcpServers, disabledMcpjsonServers)` from `~/.claude.json` and `.claude/settings*.json`."""
     disabled_all: Set[str] = set()
     disabled_mcpjson: Set[str] = set()
     resolved_cwd = project_dir.resolve() if project_dir is not None else None
+    claude_dir = _resolve_claude_config_dir(home_dir, environ)
 
+    claude_json_candidates: List[Path] = []
+    if claude_dir is not None:
+        claude_json_candidates.append(claude_dir / ".claude.json")
     if home_dir is not None:
-        claude_json = home_dir / ".claude.json"
+        home_claude_json = home_dir / ".claude.json"
+        if home_claude_json not in claude_json_candidates:
+            claude_json_candidates.append(home_claude_json)
+
+    for claude_json in claude_json_candidates:
         if claude_json.is_file():
             data = _read_json(claude_json)
             if isinstance(data, dict):
@@ -1147,8 +1180,8 @@ def _load_claude_disabled_mcps(
                             )
 
     settings_candidates: List[Path] = []
-    if home_dir is not None:
-        settings_candidates.append(home_dir / ".claude" / "settings.json")
+    if claude_dir is not None:
+        settings_candidates.append(claude_dir / "settings.json")
     if project_dir is not None:
         for root in project_search_roots(project_dir, home_dir):
             settings_candidates.append(root / ".claude" / "settings.json")
@@ -1532,12 +1565,14 @@ def discover_skills_in_dir(
 def _load_claude_enabled_plugins(
     home_dir: Optional[Path],
     project_dir: Optional[Path],
+    environ: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, bool]:
     """Merge Claude Code `enabledPlugins` flags (user -> project -> project.local)."""
     merged: Dict[str, bool] = {}
     candidates: List[Path] = []
-    if home_dir is not None:
-        candidates.append(home_dir / ".claude" / "settings.json")
+    claude_dir = _resolve_claude_config_dir(home_dir, environ)
+    if claude_dir is not None:
+        candidates.append(claude_dir / "settings.json")
     if project_dir is not None:
         candidates.append(project_dir / ".claude" / "settings.json")
         candidates.append(project_dir / ".claude" / "settings.local.json")
@@ -2121,6 +2156,10 @@ def default_discovery_targets(
     active_client = detect_active_client(env) if client == "auto" else client
     include_agy_builtins = active_client in ("all", "antigravity", "unknown")
 
+    claude_dir = _resolve_claude_config_dir(home_dir, env)
+    assert claude_dir is not None
+    codex_dir = _resolve_codex_home_dir(home_dir, env)
+
     claude_desktop_cfg, vscode_user_mcp = platform_app_config_paths(
         home_dir, sys_platform=sys_platform, environ=env
     )
@@ -2130,6 +2169,11 @@ def default_discovery_targets(
     mcp_json_files: List[Tuple[Path, str]] = [
         (root.joinpath(*rel), "project-mcp") for root in roots for rel in PROJECT_MCP_JSON_RELS
     ]
+    if env.get("CLAUDE_CONFIG_DIR", "").strip():
+        mcp_json_files.append((claude_dir / ".claude.json", "user-mcp"))
+    opencode_cfg_env = env.get("OPENCODE_CONFIG", "").strip()
+    if opencode_cfg_env:
+        mcp_json_files.append((abs_path(opencode_cfg_env), "user-mcp"))
     mcp_json_files.extend(
         [
             (home_dir / ".claude.json", "user-mcp"),
@@ -2152,7 +2196,7 @@ def default_discovery_targets(
     mcp_toml_files: List[Tuple[Path, str]] = [
         (root / ".codex" / "config.toml", "project-mcp") for root in roots
     ]
-    mcp_toml_files.append((home_dir / ".codex" / "config.toml", "user-mcp"))
+    mcp_toml_files.append((codex_dir / "config.toml", "user-mcp"))
 
     skill_dirs: List[Tuple[Path, str]] = [
         (root.joinpath(*rel), "project-skill") for root in roots for rel in PROJECT_SKILL_RELS
@@ -2173,9 +2217,9 @@ def default_discovery_targets(
     skill_dirs.extend(
         [
             (home_dir / ".agents" / "skills", "user-skill"),
-            (home_dir / ".claude" / "skills", "user-skill"),
+            (claude_dir / "skills", "user-skill"),
             (home_dir / ".cursor" / "skills", "user-skill"),
-            (home_dir / ".codex" / "skills", "user-skill"),
+            (codex_dir / "skills", "user-skill"),
             (home_dir / ".copilot" / "skills", "user-skill"),
             (home_dir / ".gemini" / "skills", "user-skill"),
             (home_dir / ".gemini" / "config" / "skills", "user-skill"),
@@ -2207,7 +2251,7 @@ def default_discovery_targets(
                 plugin_roots.append((p_dir, "project-skill"))
     plugin_roots.extend(
         [
-            (home_dir / ".claude" / "plugins", "user-plugin-skill"),
+            (claude_dir / "plugins", "user-plugin-skill"),
             (home_dir / ".gemini" / "config" / "plugins", "user-plugin-skill"),
         ]
     )

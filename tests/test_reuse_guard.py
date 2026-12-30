@@ -2270,6 +2270,67 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         self.assertEqual(stored["use_count"], 7)
         self.assertEqual(stored["last_used_at"], "2026-10-01T08:30:00Z")
 
+    def test_future_schema_version_rejected_and_extra_fields_preserved(self) -> None:
+        self.registry_file.parent.mkdir(parents=True, exist_ok=True)
+        future_doc = json.dumps(
+            {
+                "schema_version": 7,
+                "future_top_field": "do-not-destroy",
+                "tools": [
+                    {
+                        "name": "future-tool",
+                        "kind": "mcp",
+                        "path": "gh:acme/future",
+                        "summary": "From v7",
+                        "future_entry_field": {"v": 7},
+                    }
+                ],
+            }
+        )
+        self.registry_file.write_text(future_doc, encoding="utf-8")
+
+        # Both register_tool and scan_local reject schema_version > SCHEMA_VERSION without rewriting it
+        with self.assertRaises(register_tool.RegistryCorruptError):
+            register_tool.upsert_tool(
+                self.registry_file,
+                name="other",
+                kind="cli",
+                path="gh:acme/other",
+                summary="Must not downgrade v7",
+            )
+        with self.assertRaises(scan_local.RegistryCorruptError):
+            scan_local.load_registered_tools(self.registry_file)
+        self.assertEqual(self.registry_file.read_text(encoding="utf-8"), future_doc)
+
+        # On schema_version 1, unknown top-level and per-entry fields are preserved across updates & exports
+        v1_doc = {
+            "schema_version": 1,
+            "profile_owner": "team-platform",
+            "tools": [
+                {
+                    "name": "extensible-tool",
+                    "kind": "cli",
+                    "path": "gh:acme/ext",
+                    "summary": "Tool with extra metadata",
+                    "tags": ["cli"],
+                    "origin": "installed",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z",
+                    "custom_owner": "platform",
+                    "pinned_version": "2.4.1",
+                }
+            ],
+        }
+        self.registry_file.write_text(json.dumps(v1_doc), encoding="utf-8")
+        register_tool.upsert_tool(self.registry_file, name="extensible-tool", tags="extra")
+        saved = json.loads(self.registry_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["profile_owner"], "team-platform")
+        self.assertEqual(saved["tools"][0]["custom_owner"], "platform")
+        self.assertEqual(saved["tools"][0]["pinned_version"], "2.4.1")
+        exported = register_tool.export_portable_registry(self.registry_file)
+        self.assertEqual(exported["profile_owner"], "team-platform")
+        self.assertEqual(exported["tools"][0]["pinned_version"], "2.4.1")
+
 
 if __name__ == "__main__":
     unittest.main()

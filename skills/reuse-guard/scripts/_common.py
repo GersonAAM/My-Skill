@@ -316,6 +316,22 @@ def validate_registry_data(data: Any, registry_path: Path) -> Dict[str, Any]:
         raise RegistryCorruptError(
             f"Invalid schema in '{registry_path}': expected JSON object with 'tools' list."
         )
+    raw_version = data.get("schema_version", SCHEMA_VERSION)
+    if isinstance(raw_version, bool):
+        raise RegistryCorruptError(
+            f"Invalid 'schema_version' in '{registry_path}': expected integer, got boolean."
+        )
+    try:
+        schema_version = int(raw_version)
+    except (TypeError, ValueError) as exc:
+        raise RegistryCorruptError(
+            f"Invalid 'schema_version' in '{registry_path}': {exc}"
+        ) from exc
+    if schema_version < 1 or schema_version > SCHEMA_VERSION:
+        raise RegistryCorruptError(
+            f"Unsupported 'schema_version' {schema_version} in '{registry_path}' "
+            f"(supported version: <= {SCHEMA_VERSION}). Upgrade reuse-guard before modifying this registry."
+        )
     for idx, entry in enumerate(data["tools"]):
         if not isinstance(entry, dict):
             raise RegistryCorruptError(

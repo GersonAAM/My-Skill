@@ -157,17 +157,12 @@ def load_registry(registry_path: Path) -> Dict[str, Any]:
             "updated_at": utc_now_iso(),
             "tools": [],
         }
-    try:
-        schema_version = int(data.get("schema_version", SCHEMA_VERSION))
-    except (TypeError, ValueError) as exc:
-        raise RegistryCorruptError(
-            f"Invalid 'schema_version' in '{registry_path}': {exc}"
-        ) from exc
-    return {
-        "schema_version": schema_version,
-        "updated_at": str(data.get("updated_at", utc_now_iso())),
-        "tools": list(data["tools"]),
-    }
+    schema_version = int(data.get("schema_version", SCHEMA_VERSION))
+    preserved = dict(data)
+    preserved["schema_version"] = schema_version
+    preserved["updated_at"] = str(data.get("updated_at", utc_now_iso()))
+    preserved["tools"] = [dict(item) for item in data["tools"]]
+    return preserved
 
 
 def _reject_secrets(field: str, value: str) -> None:
@@ -354,31 +349,29 @@ def upsert_tool(
             if final_origin not in VALID_ORIGINS:
                 raise ValueError(f"Invalid origin '{final_origin}'.")
 
-        entry: Dict[str, Any] = {
-            "name": slug,
-            "kind": final_kind,
-            "path": final_path,
-            "summary": final_summary,
-            "tags": tag_list,
-            "origin": final_origin,
-            "created_at": created_at,
-            "updated_at": now,
-        }
+        entry: Dict[str, Any] = dict(tools[existing_index]) if existing_index is not None else {}
+        entry.update(
+            {
+                "name": slug,
+                "kind": final_kind,
+                "path": final_path,
+                "summary": final_summary,
+                "tags": tag_list,
+                "origin": final_origin,
+                "created_at": created_at,
+                "updated_at": now,
+            }
+        )
         if usage is not None:
             clean_usage = " ".join(usage.strip().split())
             if clean_usage:
                 entry["usage"] = clean_usage
-            elif existing_index is not None and tools[existing_index].get("usage"):
-                warnings.append("Cleared usage.")
-        elif existing_index is not None and tools[existing_index].get("usage"):
-            entry["usage"] = tools[existing_index]["usage"]
+            else:
+                if existing_index is not None and tools[existing_index].get("usage"):
+                    warnings.append("Cleared usage.")
+                entry.pop("usage", None)
 
         if existing_index is not None:
-            prev_entry = tools[existing_index]
-            if isinstance(prev_entry.get("use_count"), int) and prev_entry["use_count"] > 0:
-                entry["use_count"] = prev_entry["use_count"]
-            if isinstance(prev_entry.get("last_used_at"), str) and prev_entry["last_used_at"]:
-                entry["last_used_at"] = prev_entry["last_used_at"]
             tools[existing_index] = entry
         else:
             tools.append(entry)
@@ -576,11 +569,11 @@ def export_portable_registry(registry_path: Path) -> Dict[str, Any]:
         if raw_path:
             copied["path"] = to_portable_path(raw_path, registry_path)
         portable_tools.append(copied)
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "updated_at": registry["updated_at"],
-        "tools": portable_tools,
-    }
+    exported = dict(registry)
+    exported["schema_version"] = registry.get("schema_version", SCHEMA_VERSION)
+    exported["updated_at"] = registry["updated_at"]
+    exported["tools"] = portable_tools
+    return exported
 
 
 def import_portable_registry(
@@ -670,6 +663,26 @@ def import_portable_registry(
             else ""
         )
 
+        known_entry_keys = {
+            "name",
+            "kind",
+            "path",
+            "summary",
+            "tags",
+            "origin",
+            "usage",
+            "created_at",
+            "updated_at",
+            "use_count",
+            "last_used_at",
+        }
+        extra_fields: Dict[str, Any] = {}
+        for extra_k, extra_v in entry.items():
+            if extra_k not in known_entry_keys:
+                if isinstance(extra_v, str):
+                    _reject_secrets(extra_k, extra_v)
+                extra_fields[extra_k] = extra_v
+
         prepared_entries.append(
             {
                 "raw_name": raw_name,
@@ -683,6 +696,7 @@ def import_portable_registry(
                 "created_at": created_at,
                 "use_count": use_count,
                 "last_used_at": last_used_at,
+                "extra_fields": extra_fields,
             }
         )
 
@@ -738,6 +752,7 @@ def import_portable_registry(
                 final_usage = item["usage"] or ""
                 new_entry = {}
 
+            new_entry.update(item["extra_fields"])
             new_entry.update(
                 {
                     "name": final_slug,

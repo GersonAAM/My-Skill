@@ -1472,7 +1472,9 @@ def discover_skills_in_dir(
             return
 
         for name, child, is_link in _sorted_subdirs(current):
-            if name.startswith(".") or name in SKIP_DIRS:
+            if name.startswith("."):
+                continue
+            if name in SKIP_DIRS and not (child / "SKILL.md").is_file():
                 continue
             # Only symlinks need an extra resolve(); plain children inherit the parent's real path
             try:
@@ -1676,7 +1678,9 @@ def discover_plugin_ecosystem(
 
         for name, child, is_link in _sorted_subdirs(plug_dir):
             # Never descend into uninstalled marketplace catalog folders
-            if name.startswith(".") or name in SKIP_DIRS or name == "marketplaces":
+            if name.startswith(".") or name == "marketplaces":
+                continue
+            if name in SKIP_DIRS and not (child / "SKILL.md").is_file():
                 continue
             try:
                 child_resolved = child.resolve() if is_link else resolved / name

@@ -2194,6 +2194,23 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         self.assertFalse(doc["healthy"])
         self.assertTrue(any(i["type"] == "duplicate_slug" for i in doc["issues"]))
 
+    def test_skills_named_build_dist_env_or_target_are_discovered(self) -> None:
+        skills_root = self.base / "skills"
+        for sname in ("build", "dist", "env", "target"):
+            sdir = skills_root / sname
+            sdir.mkdir(parents=True)
+            (sdir / "SKILL.md").write_text(
+                f"---\nname: {sname}\ndescription: Skill named {sname}\n---\n",
+                encoding="utf-8",
+            )
+        # Real build/venv artifact folder WITHOUT SKILL.md at its root is still skipped
+        (skills_root / "node_modules" / "pkg").mkdir(parents=True)
+        (skills_root / "node_modules" / "pkg" / "SKILL.md").write_text(
+            "---\nname: hidden-nm\n---\n", encoding="utf-8"
+        )
+        found = scan_local.discover_skills_in_dir(skills_root, "user-skill")
+        self.assertEqual({e["name"] for e in found}, {"build", "dist", "env", "target"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -262,30 +262,51 @@ def _github_get_json(url: str, timeout_sec: int) -> Tuple[Optional[Any], Optiona
         return None, str(exc)
 
 
-def _fetch_github_file(owner: str, repo: str, rel_path: str, timeout_sec: int) -> Optional[str]:
+def _fetch_github_file(
+    owner: str, repo: str, rel_path: str, timeout_sec: int
+) -> Tuple[Optional[str], Optional[str]]:
+    """Fetch a single file from GitHub Contents API.
+
+    Returns `(content, error)`:
+    - `(None, None)` when the path does not exist (HTTP 404) or is a directory.
+    - `(None, error_msg)` when GitHub returns 403/429/5xx, network fails, or content cannot be read.
+    - `(text, None)` on successful read.
+    """
     url = f"https://api.github.com/repos/{quote(owner)}/{quote(repo)}/contents/{quote(rel_path)}"
     data, err = _github_get_json(url, timeout_sec=timeout_sec)
-    if err or not isinstance(data, dict):
-        return None
+    if err:
+        if err.startswith("HTTP 404:"):
+            return None, None
+        return None, f"{rel_path} ({err})"
+    if isinstance(data, list):
+        return None, None
+    if not isinstance(data, dict):
+        return None, f"{rel_path} (unexpected response payload)"
+    entry_type = data.get("type")
+    if entry_type not in (None, "file", "symlink"):
+        return None, None
     if data.get("encoding") == "base64" and isinstance(data.get("content"), str):
         try:
             raw_bytes = base64.b64decode(data["content"])[:MAX_INSPECT_BYTES]
-            return raw_bytes.decode("utf-8-sig", errors="replace")
-        except (ValueError, OSError):
-            return None
-    return None
+            return raw_bytes.decode("utf-8-sig", errors="replace"), None
+        except (ValueError, OSError) as exc:
+            return None, f"{rel_path} (base64 decode error: {exc})"
+    if int(data.get("size", 0) or 0) == 0:
+        return "", None
+    return None, f"{rel_path} (content omitted or unsupported encoding)"
 
 
 def inspect_local_directory(target_dir: Path) -> Dict[str, Any]:
     files: Dict[str, str] = {}
+    read_errors: List[str] = []
     for fname in ("package.json", "pyproject.toml", "requirements.txt", "setup.py", "SKILL.md", "README.md"):
         candidate = target_dir / fname
         if candidate.is_file():
             try:
                 with candidate.open("r", encoding="utf-8-sig", errors="replace") as handle:
                     files[fname] = handle.read(MAX_INSPECT_BYTES)
-            except OSError:
-                pass
+            except OSError as exc:
+                read_errors.append(f"{fname} ({exc})")
 
     license_spdx = "NONE"
     for lic_name in ("LICENSE", "LICENSE.md", "LICENSE.txt"):
@@ -313,12 +334,22 @@ def inspect_local_directory(target_dir: Path) -> Dict[str, Any]:
 
     lic_sig, lic_detail = classify_license(license_spdx)
     manifest_audit = analyze_manifests_and_red_flags(files)
+    sec_signal = manifest_audit["security_signal"]
+    red_flags = list(manifest_audit["red_flags"])
     blockers: List[str] = []
     if lic_sig == "blocker":
         blockers.append(lic_detail)
-    blockers.extend(f for f in manifest_audit["red_flags"] if f.startswith("BLOCKER:"))
+    blockers.extend(f for f in red_flags if f.startswith("BLOCKER:"))
+    if read_errors:
+        if sec_signal != "blocker":
+            sec_signal = "unknown"
+        err_summary = f"Incomplete audit: failed to read {', '.join(read_errors[:3])}"
+        if len(read_errors) > 3:
+            err_summary += f" (+{len(read_errors) - 3} more)"
+        red_flags.append(f"UNKNOWN: {err_summary}")
+        blockers.append(err_summary)
 
-    return {
+    report: Dict[str, Any] = {
         "status": "ok",
         "source": "local",
         "candidate": target_dir.name,
@@ -328,17 +359,20 @@ def inspect_local_directory(target_dir: Path) -> Dict[str, Any]:
         "footprint": {
             "ecosystems": manifest_audit["ecosystems"],
             "direct_dependencies": manifest_audit["direct_dependencies"],
-            "signal": manifest_audit["footprint_signal"],
+            "signal": "unknown" if (read_errors and not files) else manifest_audit["footprint_signal"],
             "detail": manifest_audit["footprint_detail"],
         },
         "security": {
-            "signal": manifest_audit["security_signal"],
-            "red_flags": manifest_audit["red_flags"],
+            "signal": sec_signal,
+            "red_flags": red_flags,
         },
         "inspected_files": sorted(files.keys()),
-        "eligible_for_reuse": len(blockers) == 0,
+        "eligible_for_reuse": len(blockers) == 0 and not read_errors,
         "blockers": blockers,
     }
+    if read_errors:
+        report["read_errors"] = read_errors
+    return report
 
 
 def inspect_github_repo(
@@ -373,27 +407,44 @@ def inspect_github_repo(
         probe_paths.append(f"skills/{subskill}/SKILL.md")
 
     files: Dict[str, str] = {}
+    read_errors: List[str] = []
     with ThreadPoolExecutor(max_workers=4) as pool:
         futs = {p: pool.submit(_fetch_github_file, owner, repo, p, timeout_sec) for p in probe_paths}
         for p, fut in futs.items():
-            content = fut.result()
-            if content is not None:
+            fetched = fut.result()
+            if fetched is None:
+                content, fetch_err = None, None
+            else:
+                content, fetch_err = fetched
+            if fetch_err is not None:
+                read_errors.append(fetch_err)
+            elif content is not None:
                 key = "SKILL.md" if p.endswith("/SKILL.md") and "SKILL.md" not in files else p
                 files[key] = content
 
     lic_sig, lic_detail = classify_license(raw_spdx)
     maint_sig, maint_detail = classify_maintenance(pushed_raw, is_archived)
     manifest_audit = analyze_manifests_and_red_flags(files)
+    sec_signal = manifest_audit["security_signal"]
+    red_flags = list(manifest_audit["red_flags"])
 
     blockers: List[str] = []
     if lic_sig == "blocker":
         blockers.append(lic_detail)
     if maint_sig == "blocker":
         blockers.append(maint_detail)
-    blockers.extend(f for f in manifest_audit["red_flags"] if f.startswith("BLOCKER:"))
+    blockers.extend(f for f in red_flags if f.startswith("BLOCKER:"))
+    if read_errors:
+        if sec_signal != "blocker":
+            sec_signal = "unknown"
+        err_summary = f"Incomplete audit: failed to read {', '.join(read_errors[:3])}"
+        if len(read_errors) > 3:
+            err_summary += f" (+{len(read_errors) - 3} more)"
+        red_flags.append(f"UNKNOWN: {err_summary}")
+        blockers.append(err_summary)
 
     label = f"{owner}/{repo}@{subskill}" if subskill else f"{owner}/{repo}"
-    return {
+    report: Dict[str, Any] = {
         "status": "ok",
         "source": "github",
         "candidate": label,
@@ -410,23 +461,31 @@ def inspect_github_repo(
         "footprint": {
             "ecosystems": manifest_audit["ecosystems"],
             "direct_dependencies": manifest_audit["direct_dependencies"],
-            "signal": manifest_audit["footprint_signal"],
+            "signal": "unknown" if (read_errors and not files) else manifest_audit["footprint_signal"],
             "detail": manifest_audit["footprint_detail"],
         },
         "security": {
-            "signal": manifest_audit["security_signal"],
-            "red_flags": manifest_audit["red_flags"],
+            "signal": sec_signal,
+            "red_flags": red_flags,
         },
         "inspected_files": sorted(files.keys()),
-        "eligible_for_reuse": len(blockers) == 0,
+        "eligible_for_reuse": len(blockers) == 0 and not read_errors,
         "blockers": blockers,
     }
+    if read_errors:
+        report["read_errors"] = read_errors
+    return report
 
 
 def format_markdown_proposal(report: Dict[str, Any]) -> str:
     if report.get("status") != "ok":
         return f"### Reuse Guard Audit Unavailable\n- **Candidate:** `{report.get('candidate')}`\n- **Reason:** {report.get('error')}"
-    verdict_hint = "REUSE / FORK (Verify >=80% Functional Fit)" if report["eligible_for_reuse"] else "DISQUALIFIED (Blocker Detected -> BUILD)"
+    if report["eligible_for_reuse"]:
+        verdict_hint = "REUSE / FORK (Verify >=80% Functional Fit)"
+    elif report.get("security", {}).get("signal") == "unknown":
+        verdict_hint = "AUDIT INCOMPLETE (Unreadable Files -> Do Not Auto-Approve)"
+    else:
+        verdict_hint = "DISQUALIFIED (Blocker Detected -> BUILD)"
     url_part = f" ({report['url']})" if report.get("url") else f" (`{report.get('path', '')}`)"
     stars = report.get("stars", "n/a")
     pushed = report["maintenance"].get("pushed") or "local"

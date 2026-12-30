@@ -1405,10 +1405,27 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
             "archived": False,
         }
         with mock.patch.object(inspect_candidate, "_github_get_json", return_value=(fake_meta, None)), \
-                mock.patch.object(inspect_candidate, "_fetch_github_file", return_value=None):
+                mock.patch.object(inspect_candidate, "_fetch_github_file", return_value=(None, None)):
             gh_rep = inspect_candidate.inspect_github_repo("acme", "pg-mcp", None, timeout_sec=5)
             self.assertTrue(gh_rep["eligible_for_reuse"])
             self.assertEqual(gh_rep["license"]["signal"], "pass")
+
+        # 4. Distinguishes HTTP 404 (missing file) from HTTP 403 rate-limit / read errors
+        def fake_github_json_403(url: str, timeout_sec: int):
+            if "/contents/" not in url:
+                return fake_meta, None
+            if url.endswith("/contents/README.md"):
+                return None, "HTTP 404: Not Found"
+            return None, "HTTP 403: rate limit exceeded"
+
+        with mock.patch.object(inspect_candidate, "_github_get_json", side_effect=fake_github_json_403):
+            rate_limited_rep = inspect_candidate.inspect_github_repo("acme", "pg-mcp", None, timeout_sec=5)
+            self.assertFalse(rate_limited_rep["eligible_for_reuse"])
+            self.assertEqual(rate_limited_rep["security"]["signal"], "unknown")
+            self.assertEqual(rate_limited_rep["inspected_files"], [])
+            self.assertTrue(rate_limited_rep.get("read_errors"))
+            self.assertNotIn("README.md", " ".join(rate_limited_rep["read_errors"]))
+            self.assertIn("AUDIT INCOMPLETE", inspect_candidate.format_markdown_proposal(rate_limited_rep))
 
     # [P16] Plugin manifests & Lifecycle Hooks (SessionStart inventory + PreToolUse Security Gate)
     def test_plugin_manifests_and_lifecycle_hooks(self) -> None:

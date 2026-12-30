@@ -351,8 +351,7 @@ def tokenize(text: str, drop_stopwords: bool = False) -> List[str]:
     folded = _DOTTED_RE.sub(_join_dotted, folded)
     raw_tokens = _TOKEN_RE.findall(folded)
     if drop_stopwords:
-        filtered = [t for t in raw_tokens if t not in STOPWORDS]
-        return filtered if filtered else raw_tokens
+        return [t for t in raw_tokens if t not in STOPWORDS]
     return raw_tokens
 
 
@@ -2203,7 +2202,7 @@ def score_tool(
 ) -> float:
     """Compute lexical retrieval score (0.0-1.0) for candidate ranking."""
     if not query_tokens:
-        return 1.0
+        return 0.0
     prepared_tokens = prepared if prepared is not None else prepare_query(query_tokens)
 
     name_tokens = set(tokenize(tool.get("name", "")))
@@ -2549,33 +2548,40 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.kind:
         catalog = [item for item in catalog if item.get("kind") == args.kind]
 
-    query_tokens = tokenize(args.query, drop_stopwords=True)
-    prepared = prepare_query(query_tokens)
+    has_raw_query = bool(args.query.strip())
+    query_tokens = tokenize(args.query, drop_stopwords=True) if has_raw_query else []
     scored: List[Dict[str, Any]] = []
 
-    for item in catalog:
-        score = score_tool(query_tokens, item, prepared=prepared) if query_tokens else 1.0
-        if query_tokens and score < args.min_score:
-            continue
-        compact_entry: Dict[str, Any] = {
-            "name": item["name"],
-            "kind": item["kind"],
-            "score": score,
-            "source": item["source"],
-            "path": item["path"],
-            "summary": item["summary"][:140],
-        }
-        if item.get("tags"):
-            compact_entry["tags"] = item["tags"][:8]
-        if item.get("usage"):
-            compact_entry["usage"] = str(item["usage"])[:160]
-        if item.get("origin"):
-            compact_entry["origin"] = item["origin"]
-        if item.get("use_count"):
-            compact_entry["use_count"] = item["use_count"]
-        if item.get("exists") is False:
-            compact_entry["exists"] = False
-        scored.append(compact_entry)
+    if has_raw_query and not query_tokens:
+        warnings.append(
+            f"Query '{args.query}' produced no usable search tokens (need 2+ ASCII alphanumeric characters); "
+            "returning no matches instead of listing everything."
+        )
+    else:
+        prepared = prepare_query(query_tokens)
+        for item in catalog:
+            score = score_tool(query_tokens, item, prepared=prepared) if query_tokens else 1.0
+            if query_tokens and score < args.min_score:
+                continue
+            compact_entry: Dict[str, Any] = {
+                "name": item["name"],
+                "kind": item["kind"],
+                "score": score,
+                "source": item["source"],
+                "path": item["path"],
+                "summary": item["summary"][:140],
+            }
+            if item.get("tags"):
+                compact_entry["tags"] = item["tags"][:8]
+            if item.get("usage"):
+                compact_entry["usage"] = str(item["usage"])[:160]
+            if item.get("origin"):
+                compact_entry["origin"] = item["origin"]
+            if item.get("use_count"):
+                compact_entry["use_count"] = item["use_count"]
+            if item.get("exists") is False:
+                compact_entry["exists"] = False
+            scored.append(compact_entry)
 
     scored.sort(
         key=lambda x: (

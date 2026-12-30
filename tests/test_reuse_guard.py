@@ -2026,6 +2026,25 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 register_tool.main(["--registry", str(self.registry_file), "--list", "--dry-run"])
 
+    def test_empty_token_queries_return_empty_with_warning(self) -> None:
+        register_tool.upsert_tool(
+            self.registry_file,
+            name="pg-helper",
+            kind="cli",
+            path="gh:acme/pg-helper",
+            summary="Postgres query helper",
+            tags="postgres,sql",
+        )
+        for unsearchable_q in ("C", "翻译", "create a new tool"):
+            res = self._scan(
+                "--query", unsearchable_q,
+                "--registry", str(self.registry_file),
+                "--no-default-paths",
+            )
+            self.assertEqual(res["matches"], [], unsearchable_q)
+            self.assertTrue(res.get("warnings"), unsearchable_q)
+        self.assertEqual(scan_local.score_tool([], {"name": "pg-helper"}), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

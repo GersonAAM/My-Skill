@@ -65,11 +65,18 @@ _MIXED_TOKEN_PREFIX_RE = re.compile(
     r"^(?:(?:sk|pk|rk)-(?:proj-|ant-[a-z0-9]+-|live-|test-)?|pypi-|tok_|sec_)[A-Za-z0-9_-]{12,}$",
     re.IGNORECASE,
 )
-_SECRET_ASSIGNMENT_RE = re.compile(
-    r"(?:--?(?:api[-_]?key|auth[-_]?token|access[-_]?token|client[-_]?secret|"
-    r"private[-_]?key|secret[-_]?key|password|passwd)|"
-    r"\b[A-Z0-9_]*(?:API_KEY|AUTH_TOKEN|ACCESS_TOKEN|SECRET_KEY|CLIENT_SECRET|"
-    r"PRIVATE_KEY|PASSWORD))\s*[=:]\s*['\"]?([^\s'\";,]{8,})",
+_CLI_SECRET_FLAG_RE = re.compile(
+    r"--(?:api[-_]?key|auth[-_]?token|access[-_]?token|bearer[-_]?token|"
+    r"refresh[-_]?token|session[-_]?token|token|client[-_]?secret|"
+    r"private[-_]?key|secret[-_]?key|secret|password|passwd|access[-_]?key|pat|jwt)\b"
+    r"(?:\s*[=:]\s*|\s+)['\"]?(?!--?)([^\s'\";,]{4,})",
+    re.IGNORECASE,
+)
+_ENV_SECRET_ASSIGN_RE = re.compile(
+    r"\b(?:[A-Za-z0-9_]*?(?:api[_-]?key|auth[_-]?token|access[_-]?token|"
+    r"bearer[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|"
+    r"private[_-]?key|secret[_-]?key|access[_-]?key)|"
+    r"(?:[A-Za-z0-9_]+_)?(?:token|secret|password|passwd))\s*=\s*['\"]?([^\s'\";,]{4,})",
     re.IGNORECASE,
 )
 _URI_TOKEN_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+")
@@ -143,10 +150,32 @@ def _is_placeholder_value(val: str) -> bool:
     if stripped.startswith(("$", "%", "<", "{")) or stripped.endswith((">", "}", "%")):
         return True
     upper = stripped.upper()
-    if upper.startswith(("YOUR_", "REPLACE_", "CHANGE_ME", "CHANGEME", "EXAMPLE", "XXX", "***")):
+    if upper.startswith(
+        (
+            "YOUR_",
+            "YOUR-",
+            "REPLACE_",
+            "REPLACE-",
+            "CHANGE_ME",
+            "CHANGEME",
+            "EXAMPLE",
+            "XXX",
+            "***",
+            "REDACTED",
+            "PLACEHOLDER",
+            "DUMMY",
+            "INSERT_",
+            "TODO",
+        )
+    ):
         return True
-    # Pure uppercase ENV_VAR_NAME reference without digits/lowercase secret entropy
-    if re.match(r"^[A-Z][A-Z0-9_]{2,}$", stripped):
+    if upper in ("NONE", "NULL", "TBD", "TOKEN", "SECRET", "PASSWORD", "API_KEY"):
+        return True
+    # Pure uppercase symbolic reference with underscores and ZERO digits (e.g. OPENAI_API_KEY, TOKEN_HERE)
+    if re.match(
+        r"^[A-Z]+(?:_[A-Z]+)*_(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|VAR|NAME|HERE)$",
+        stripped,
+    ):
         return True
     return False
 
@@ -200,11 +229,11 @@ def find_secret_like(text: str) -> Optional[str]:
         uri_sec = _find_uri_secret(uri_match.group(0))
         if uri_sec:
             return uri_sec
-    assign_match = _SECRET_ASSIGNMENT_RE.search(text)
-    if assign_match:
-        assigned_val = assign_match.group(1)
-        if not _is_placeholder_value(assigned_val):
-            return assign_match.group(0)
+    for pat in (_CLI_SECRET_FLAG_RE, _ENV_SECRET_ASSIGN_RE):
+        for assign_match in pat.finditer(text):
+            assigned_val = assign_match.group(1)
+            if not _is_placeholder_value(assigned_val):
+                return assign_match.group(0)
     for token in _SECRET_TOKEN_SPLIT_RE.split(text):
         tok_sec = find_token_secret(token)
         if tok_sec:

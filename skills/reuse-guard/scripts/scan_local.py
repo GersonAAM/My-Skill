@@ -563,7 +563,10 @@ def load_registered_tools(
                     {
                         t.strip()
                         for t in (raw_tags if isinstance(raw_tags, list) else [])
-                        if isinstance(t, str) and t.strip()
+                        if isinstance(t, str)
+                        and t.strip()
+                        and not find_secret_like(t.strip())
+                        and not SECRET_PREFIX_RE.match(t.strip())
                     }
                 ),
                 "source": "registry",

@@ -242,6 +242,9 @@ def upsert_tool(
 
     `usage=None` preserves the stored usage; `usage=""` clears it.
     """
+    _reject_secrets("name", name)
+    if tags:
+        _reject_secrets("tags", tags)
     slug = normalize_slug(name)
     tag_list = normalize_tags(tags)
     warnings: List[str] = []
@@ -498,6 +501,18 @@ def doctor_registry(registry_path: Path) -> Dict[str, Any]:
                         "detail": f"Field '{field}' appears to contain a credential.",
                     }
                 )
+        raw_tags = entry.get("tags")
+        if isinstance(raw_tags, list):
+            for tag_val in raw_tags:
+                if isinstance(tag_val, str) and find_secret_like(tag_val):
+                    issues.append(
+                        {
+                            "type": "secret_detected",
+                            "name": raw_name,
+                            "detail": "Field 'tags' appears to contain a credential.",
+                        }
+                    )
+                    break
 
     healthy = not missing_paths and not issues
     return {

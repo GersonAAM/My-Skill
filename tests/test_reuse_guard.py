@@ -1524,6 +1524,32 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         self.assertEqual(own_repo_rep["security"]["signal"], "caution")
         self.assertEqual(own_repo_rep["blockers"], [])
 
+        # 6. LGPL is weak-copyleft CAUTION (not strong GPL blocker) and ISC is permissive PASS
+        lgpl_dir = self.base / "lgpl-cand"
+        lgpl_dir.mkdir()
+        (lgpl_dir / "LICENSE").write_text(
+            "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n"
+            "This version of the GNU Lesser General Public License incorporates\n"
+            "the terms and conditions of version 3 of the GNU General Public License.\n",
+            encoding="utf-8",
+        )
+        lgpl_rep = inspect_candidate.inspect_local_directory(lgpl_dir)
+        self.assertEqual(lgpl_rep["license"]["spdx"], "LGPL-3.0")
+        self.assertEqual(lgpl_rep["license"]["signal"], "caution")
+        self.assertTrue(lgpl_rep["eligible_for_reuse"])
+
+        isc_dir = self.base / "isc-cand"
+        isc_dir.mkdir()
+        (isc_dir / "LICENSE").write_text(
+            "ISC License\n\nPermission to use, copy, modify, and/or distribute this software "
+            "for any purpose with or without fee is hereby granted...\n",
+            encoding="utf-8",
+        )
+        isc_rep = inspect_candidate.inspect_local_directory(isc_dir)
+        self.assertEqual(isc_rep["license"]["spdx"], "ISC")
+        self.assertEqual(isc_rep["license"]["signal"], "pass")
+        self.assertTrue(isc_rep["eligible_for_reuse"])
+
     # [P16] Plugin manifests & Lifecycle Hooks (SessionStart inventory + PreToolUse Security Gate)
     def test_plugin_manifests_and_lifecycle_hooks(self) -> None:
         for rel in ("plugin.json", ".claude-plugin/plugin.json", "hooks.json", "hooks/hooks.json"):

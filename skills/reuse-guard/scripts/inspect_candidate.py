@@ -50,8 +50,15 @@ PERMISSIVE_LICENSES: Set[str] = {
     "Unlicense",
     "Zlib",
 }
+_PERMISSIVE_BY_UPPER: Dict[str, str] = {lic.upper(): lic for lic in PERMISSIVE_LICENSES}
 WEAK_COPYLEFT_LICENSES: Set[str] = {
+    "CDDL-1.0",
+    "CDDL-1.1",
+    "EPL-1.0",
     "EPL-2.0",
+    "LGPL-2.0",
+    "LGPL-2.0-only",
+    "LGPL-2.0-or-later",
     "LGPL-2.1",
     "LGPL-2.1-only",
     "LGPL-2.1-or-later",
@@ -60,6 +67,8 @@ WEAK_COPYLEFT_LICENSES: Set[str] = {
     "LGPL-3.0-or-later",
     "MPL-2.0",
 }
+_WEAK_COPYLEFT_BY_UPPER: Dict[str, str] = {lic.upper(): lic for lic in WEAK_COPYLEFT_LICENSES}
+WEAK_COPYLEFT_PREFIXES = ("LGPL", "MPL", "EPL", "CDDL")
 STRONG_COPYLEFT_PREFIXES = ("AGPL", "GPL", "SSPL", "CC-BY-NC", "BUSL")
 
 GITHUB_REPO_RE = re.compile(
@@ -127,16 +136,92 @@ def parse_github_target(target: str) -> Optional[Tuple[str, str, Optional[str]]]
 def classify_license(spdx_id: str) -> Tuple[str, str]:
     """Return (signal, detail) where signal is 'pass', 'caution', or 'blocker'."""
     lic = (spdx_id or "NONE").strip()
-    if not lic or lic.upper() in ("NONE", "NOASSERTION", "OTHER"):
-        return "blocker", f"Missing or non-standard SPDX license ('{lic or 'NONE'}')."
-    if lic in PERMISSIVE_LICENSES:
-        return "pass", f"Permissive OSI license ({lic})."
-    if lic in WEAK_COPYLEFT_LICENSES:
-        return "caution", f"Weak copyleft license ({lic}); keep isolated behind CLI/process boundary."
     upper = lic.upper()
+    if not lic or upper in ("NONE", "NOASSERTION", "OTHER"):
+        return "blocker", f"Missing or non-standard SPDX license ('{lic or 'NONE'}')."
+    if upper in _PERMISSIVE_BY_UPPER:
+        canonical = _PERMISSIVE_BY_UPPER[upper]
+        return "pass", f"Permissive OSI license ({canonical})."
+    if upper in _WEAK_COPYLEFT_BY_UPPER or upper.startswith(WEAK_COPYLEFT_PREFIXES):
+        canonical = _WEAK_COPYLEFT_BY_UPPER.get(upper, lic)
+        return "caution", f"Weak copyleft license ({canonical}); keep isolated behind CLI/process boundary."
     if upper.startswith(STRONG_COPYLEFT_PREFIXES):
         return "blocker", f"Restrictive or strong copyleft license ({lic})."
     return "caution", f"Unrecognized SPDX license ({lic}); verify redistribution terms manually."
+
+
+def detect_license_from_text(text: str) -> str:
+    """Identify SPDX license ID from raw LICENSE/COPYING file text."""
+    head = text[:4096]
+    upper = head.upper()
+    if not upper.strip():
+        return "NONE"
+    # Check LGPL BEFORE GPL because LGPL texts reference the GNU General Public License
+    if (
+        "GNU LESSER GENERAL PUBLIC LICENSE" in upper
+        or "GNU LIBRARY GENERAL PUBLIC LICENSE" in upper
+    ):
+        return "LGPL-2.1" if "VERSION 2.1" in upper else "LGPL-3.0"
+    if "GNU AFFERO GENERAL PUBLIC LICENSE" in upper:
+        return "AGPL-3.0"
+    if "GNU GENERAL PUBLIC LICENSE" in upper:
+        return "GPL-2.0" if "VERSION 2," in upper else "GPL-3.0"
+    if (
+        "ISC LICENSE" in upper
+        or "PERMISSION TO USE, COPY, MODIFY, AND/OR DISTRIBUTE THIS SOFTWARE FOR ANY PURPOSE" in upper
+    ):
+        return "ISC"
+    if "ZERO-CLAUSE BSD" in upper or "BSD ZERO CLAUSE" in upper:
+        return "0BSD"
+    if "MIT NO ATTRIBUTION" in upper or "MIT-0" in upper:
+        return "MIT-0"
+    if "MIT LICENSE" in upper or "PERMISSION IS HEREBY GRANTED, FREE OF CHARGE" in upper:
+        return "MIT"
+    if "APACHE LICENSE" in upper and "VERSION 2.0" in upper:
+        return "Apache-2.0"
+    if "MOZILLA PUBLIC LICENSE" in upper:
+        return "MPL-2.0"
+    if "ECLIPSE PUBLIC LICENSE" in upper:
+        return "EPL-2.0"
+    if (
+        "THE UNLICENSE" in upper
+        or "DEDICATE ANY AND ALL COPYRIGHT INTEREST IN THE SOFTWARE TO THE PUBLIC DOMAIN" in upper
+    ):
+        return "Unlicense"
+    if "CREATIVE COMMONS ZERO" in upper or "CC0 1.0" in upper:
+        return "CC0-1.0"
+    if "ZLIB LICENSE" in upper or "PROVIDED 'AS-IS', WITHOUT ANY EXPRESS OR IMPLIED" in upper:
+        return "Zlib"
+    if "BSD" in upper or "REDISTRIBUTION AND USE IN SOURCE AND BINARY FORMS" in upper:
+        if "NEITHER THE NAME" in upper or "3-CLAUSE" in upper:
+            return "BSD-3-Clause"
+        return "BSD-2-Clause"
+    return "OTHER"
+
+
+def _extract_manifest_declared_license(files: Dict[str, str]) -> str:
+    pkg_raw = files.get("package.json")
+    if pkg_raw:
+        try:
+            pkg = json.loads(pkg_raw.lstrip("\ufeff"))
+        except json.JSONDecodeError:
+            pkg = None
+        if isinstance(pkg, dict):
+            lic_field = pkg.get("license")
+            if isinstance(lic_field, str) and lic_field.strip():
+                return lic_field.strip()
+            if isinstance(lic_field, dict) and isinstance(lic_field.get("type"), str):
+                return lic_field["type"].strip()
+    pyproject_raw = files.get("pyproject.toml")
+    if pyproject_raw:
+        m = re.search(
+            r'^\s*license\s*=\s*(?:\{\s*text\s*=\s*)?["\']([A-Za-z0-9._+-]+)["\']',
+            pyproject_raw,
+            re.MULTILINE,
+        )
+        if m:
+            return m.group(1).strip()
+    return ""
 
 
 def classify_maintenance(pushed_iso: str, is_archived: bool, now: Optional[datetime] = None) -> Tuple[str, str]:
@@ -589,28 +674,20 @@ def inspect_local_directory(target_dir: Path) -> Dict[str, Any]:
     _collect_local_skill_and_script_files(target_dir, files, read_errors)
 
     license_spdx = "NONE"
-    for lic_name in ("LICENSE", "LICENSE.md", "LICENSE.txt"):
+    for lic_name in ("LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING.LESSER", "COPYING"):
         lic_file = target_dir / lic_name
         if lic_file.is_file():
             try:
-                head = lic_file.read_text(encoding="utf-8-sig", errors="replace")[:2048]
+                head = lic_file.read_text(encoding="utf-8-sig", errors="replace")[:4096]
             except OSError:
                 head = ""
-            if "MIT License" in head or "Permission is hereby granted, free of charge" in head:
-                license_spdx = "MIT"
-            elif "Apache License" in head and "Version 2.0" in head:
-                license_spdx = "Apache-2.0"
-            elif "BSD" in head:
-                license_spdx = "BSD-3-Clause"
-            elif "Mozilla Public License" in head:
-                license_spdx = "MPL-2.0"
-            elif "GNU AFFERO GENERAL PUBLIC LICENSE" in head.upper():
-                license_spdx = "AGPL-3.0"
-            elif "GNU GENERAL PUBLIC LICENSE" in head.upper():
-                license_spdx = "GPL-3.0"
-            else:
-                license_spdx = "OTHER"
-            break
+            license_spdx = detect_license_from_text(head)
+            if license_spdx != "OTHER":
+                break
+    if license_spdx in ("NONE", "OTHER"):
+        declared_lic = _extract_manifest_declared_license(files)
+        if declared_lic:
+            license_spdx = declared_lic
 
     lic_sig, lic_detail = classify_license(license_spdx)
     manifest_audit = analyze_manifests_and_red_flags(files)

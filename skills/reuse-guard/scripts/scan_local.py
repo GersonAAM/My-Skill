@@ -1002,6 +1002,88 @@ def _read_json(path: Path, lenient: bool = True) -> Any:
         return None
 
 
+def _collect_str_list(obj: Any) -> Set[str]:
+    if not isinstance(obj, list):
+        return set()
+    return {x.strip() for x in obj if isinstance(x, str) and x.strip()}
+
+
+def _load_claude_disabled_mcps(
+    home_dir: Optional[Path],
+    project_dir: Optional[Path],
+) -> Tuple[Set[str], Set[str]]:
+    """Collect `(disabledMcpServers, disabledMcpjsonServers)` from `~/.claude.json` and `.claude/settings*.json`."""
+    disabled_all: Set[str] = set()
+    disabled_mcpjson: Set[str] = set()
+    resolved_cwd = project_dir.resolve() if project_dir is not None else None
+
+    if home_dir is not None:
+        claude_json = home_dir / ".claude.json"
+        if claude_json.is_file():
+            data = _read_json(claude_json)
+            if isinstance(data, dict):
+                disabled_all.update(_collect_str_list(data.get("disabledMcpServers")))
+                disabled_mcpjson.update(_collect_str_list(data.get("disabledMcpjsonServers")))
+                projects_obj = data.get("projects")
+                if isinstance(projects_obj, dict) and resolved_cwd is not None:
+                    for proj_key, proj_cfg in projects_obj.items():
+                        if not isinstance(proj_key, str) or not isinstance(proj_cfg, dict):
+                            continue
+                        try:
+                            proj_path = Path(os.path.expanduser(proj_key)).resolve()
+                        except OSError:
+                            continue
+                        if _is_same_or_subpath(resolved_cwd, proj_path):
+                            disabled_all.update(
+                                _collect_str_list(proj_cfg.get("disabledMcpServers"))
+                            )
+                            disabled_mcpjson.update(
+                                _collect_str_list(proj_cfg.get("disabledMcpjsonServers"))
+                            )
+
+    settings_candidates: List[Path] = []
+    if home_dir is not None:
+        settings_candidates.append(home_dir / ".claude" / "settings.json")
+    if project_dir is not None:
+        for root in project_search_roots(project_dir, home_dir):
+            settings_candidates.append(root / ".claude" / "settings.json")
+            settings_candidates.append(root / ".claude" / "settings.local.json")
+
+    for cfg_file in settings_candidates:
+        if not cfg_file.is_file():
+            continue
+        sdata = _read_json(cfg_file)
+        if isinstance(sdata, dict):
+            disabled_all.update(_collect_str_list(sdata.get("disabledMcpServers")))
+            disabled_mcpjson.update(_collect_str_list(sdata.get("disabledMcpjsonServers")))
+
+    return disabled_all, disabled_mcpjson
+
+
+def _is_entry_disabled_by_claude_lists(
+    entry: Mapping[str, Any],
+    disabled_all: Set[str],
+    disabled_mcpjson: Set[str],
+) -> bool:
+    if entry.get("kind") != "mcp":
+        return False
+    name = str(entry.get("name", "")).strip()
+    if not name:
+        return False
+    if name in disabled_all:
+        return True
+    plug = entry.get("plugin_name")
+    if isinstance(plug, str) and plug:
+        for item in disabled_all:
+            if item == f"plugin:{plug}:{name}" or item.endswith(f":{name}"):
+                return True
+    if disabled_mcpjson and name in disabled_mcpjson:
+        raw_path = str(entry.get("path", ""))
+        if Path(raw_path).name == ".mcp.json":
+            return True
+    return False
+
+
 def extract_mcp_entries_from_data(
     data: Any,
     config_path: Path,
@@ -1015,8 +1097,13 @@ def extract_mcp_entries_from_data(
 
     discovered: List[Dict[str, Any]] = []
     seen_local: Set[str] = set()
+    disabled_names: Set[str] = (
+        _collect_str_list(data.get("disabledMcpServers"))
+        | _collect_str_list(data.get("disabledMcpjsonServers"))
+    )
 
-    # 1. Project-scoped overrides in ~/.claude.json (`projects.<abs_path>.mcpServers`)
+    # 1. Project-scoped overrides in ~/.claude.json (`projects.<abs_path>.mcpServers`
+    #    plus `disabledMcpServers` / `disabledMcpjsonServers` lists).
     #    Match ONLY entries that apply to `project_dir` (most specific path first).
     projects_obj = data.get("projects")
     if isinstance(projects_obj, dict) and project_dir is not None:
@@ -1025,16 +1112,18 @@ def extract_mcp_entries_from_data(
         for proj_key, proj_cfg in projects_obj.items():
             if not isinstance(proj_key, str) or not isinstance(proj_cfg, dict):
                 continue
-            mcp_map = proj_cfg.get("mcpServers")
-            if not isinstance(mcp_map, dict) or not mcp_map:
-                continue
             try:
                 proj_path = Path(os.path.expanduser(proj_key)).resolve()
             except OSError:
                 continue
             if _is_same_or_subpath(resolved_cwd, proj_path):
-                matching_proj_maps.append((len(proj_path.parts), mcp_map))
+                disabled_names.update(_collect_str_list(proj_cfg.get("disabledMcpServers")))
+                disabled_names.update(_collect_str_list(proj_cfg.get("disabledMcpjsonServers")))
+                mcp_map = proj_cfg.get("mcpServers")
+                if isinstance(mcp_map, dict) and mcp_map:
+                    matching_proj_maps.append((len(proj_path.parts), mcp_map))
 
+        seen_local.update(disabled_names)
         matching_proj_maps.sort(key=lambda item: -item[0])
         for _, mcp_map in matching_proj_maps:
             for srv_name, srv_cfg in mcp_map.items():
@@ -1051,6 +1140,8 @@ def extract_mcp_entries_from_data(
                         clean_srv, srv_cfg, config_path, "project-mcp", plugin_name=plugin_name
                     )
                 )
+    else:
+        seen_local.update(disabled_names)
 
     # 2. Top-level global/file MCP server maps (Zed uses `context_servers`, OpenCode uses `mcp`)
     _MCP_ENTRY_KEYS = ("command", "url", "httpUrl", "serverUrl", "type", "disabled", "enabled")
@@ -2494,6 +2585,14 @@ def scan_default_targets(
                 continue
             seen_paths.add(resolved)
             entries.extend(handler(target_path, label))
+
+    disabled_all, disabled_mcpjson = _load_claude_disabled_mcps(home_dir, project_dir)
+    if disabled_all or disabled_mcpjson:
+        entries = [
+            e
+            for e in entries
+            if not _is_entry_disabled_by_claude_lists(e, disabled_all, disabled_mcpjson)
+        ]
 
     schema_entries: List[Dict[str, Any]] = []
     for target_path, label in targets["mcp_schemas"]:

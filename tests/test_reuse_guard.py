@@ -1674,6 +1674,18 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         proj.mkdir(parents=True)
 
         # 1. JSON & TOML MCP configs with disabled/enabled=false servers + project-level disablement
+        #    INCLUDING Claude Code's `disabledMcpServers` and `disabledMcpjsonServers` lists
+        (proj / ".mcp.json").write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "active-proj-mcp": {"command": "npx", "args": ["proj-ok-mcp"]},
+                        "rejected-mcpjson-srv": {"command": "npx", "args": ["rejected-mcp"]},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
         (fake_home / ".claude.json").parent.mkdir(parents=True, exist_ok=True)
         (fake_home / ".claude.json").write_text(
             json.dumps(
@@ -1685,18 +1697,21 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
                             "args": ["off-mcp"],
                             "disabled": True,
                         },
+                        "toggled-off-global": {"command": "npx", "args": ["toggled-off-mcp"]},
                         "muted-in-proj": {"command": "npx", "args": ["muted-mcp"]},
                         "legacy-remote": {"serverUrl": "https://mcp.example.com/mcp?secret=xyz"},
                     },
                     "projects": {
                         str(proj): {
+                            "disabledMcpServers": ["toggled-off-global"],
+                            "disabledMcpjsonServers": ["rejected-mcpjson-srv"],
                             "mcpServers": {
                                 "muted-in-proj": {
                                     "command": "npx",
                                     "args": ["muted-mcp"],
                                     "enabled": False,
                                 }
-                            }
+                            },
                         }
                     },
                 }
@@ -1773,7 +1788,14 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
 
         self.assertEqual(
             set(mcps.keys()),
-            {"active-global", "legacy-remote", "active_toml", "blender", "dak-notebook"},
+            {
+                "active-global",
+                "active-proj-mcp",
+                "legacy-remote",
+                "active_toml",
+                "blender",
+                "dak-notebook",
+            },
         )
         # Active plugin schema tags merged into dak-notebook without duplicating data-kit_dak-notebook
         self.assertIn("notebook", mcps["dak-notebook"]["tags"])

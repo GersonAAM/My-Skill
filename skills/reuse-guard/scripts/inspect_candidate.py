@@ -34,6 +34,11 @@ if _SCRIPT_DIR not in sys.path:
 
 from _common import abs_path  # noqa: E402
 
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - Python < 3.11
+    tomllib = None  # type: ignore[assignment]
+
 HTTP_USER_AGENT = "reuse-guard/1.1 (stdlib-only; +https://github.com/GersonAAM/My-Skill)"
 MAX_INSPECT_BYTES = 131072
 
@@ -118,7 +123,169 @@ SETUP_PY_EXEC_RE = re.compile(
     r"\b(?:urllib\.request|urlopen|requests\.(?:get|post)|subprocess\.(?:Popen|run|call|check_output)|"
     r"os\.system|socket\.connect|base64\.b64decode)\b"
 )
-PYPROJECT_DEP_LINE_RE = re.compile(r'^\s*["\']([A-Za-z0-9][A-Za-z0-9._-]*)')
+_DEP_PKG_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+_TOML_QUOTED_STR_RE = re.compile(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'')
+
+
+def _norm_dep_pkg(raw_spec: str) -> Optional[str]:
+    m = _DEP_PKG_NAME_RE.match(raw_spec)
+    if not m:
+        return None
+    return re.sub(r"[-_.]+", "-", m.group(1).lower())
+
+
+def _strip_toml_line_comment(line: str) -> str:
+    in_quote: Optional[str] = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\" and in_quote == '"':
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+        elif ch in ('"', "'"):
+            in_quote = ch
+        elif ch == "#":
+            return line[:idx]
+    return line
+
+
+def _unquoted_bracket_delta(text: str) -> int:
+    delta = 0
+    in_quote: Optional[str] = None
+    escaped = False
+    for ch in text:
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\" and in_quote == '"':
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+        elif ch in ('"', "'"):
+            in_quote = ch
+        elif ch in ("[", "{"):
+            delta += 1
+        elif ch in ("]", "}"):
+            delta -= 1
+    return delta
+
+
+def _slice_until_unquoted_close_bracket(text: str) -> Tuple[str, bool]:
+    """Return `(prefix_before_closing_bracket, closed)` given text after opening `[`."""
+    depth = 1
+    in_quote: Optional[str] = None
+    escaped = False
+    for idx, ch in enumerate(text):
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\" and in_quote == '"':
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+        elif ch in ('"', "'"):
+            in_quote = ch
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return text[:idx], True
+    return text, False
+
+
+def _count_pyproject_dependencies_fallback(pyproject_raw: str) -> int:
+    """Zero-dependency Python 3.8+ parser for PEP 621 `dependencies` and Poetry `[tool.poetry.dependencies]`."""
+    deps: Set[str] = set()
+    section = ""
+    in_project_deps = False
+    deps_buf: List[str] = []
+    poetry_val_depth = 0
+
+    for raw_line in pyproject_raw.splitlines():
+        line = _strip_toml_line_comment(raw_line).strip()
+        if not line:
+            continue
+
+        if in_project_deps:
+            chunk, closed = _slice_until_unquoted_close_bracket(line)
+            deps_buf.append(chunk)
+            if closed:
+                joined = "\n".join(deps_buf)
+                for m in _TOML_QUOTED_STR_RE.finditer(joined):
+                    lit = m.group(1) if m.group(1) is not None else m.group(2)
+                    pkg = _norm_dep_pkg(lit)
+                    if pkg:
+                        deps.add(pkg)
+                deps_buf.clear()
+                in_project_deps = False
+            continue
+
+        if poetry_val_depth > 0:
+            poetry_val_depth = max(0, poetry_val_depth + _unquoted_bracket_delta(line))
+            continue
+
+        if line.startswith("[") and line.endswith("]"):
+            section = line.strip("[]").strip().lower()
+            continue
+
+        if section == "project":
+            dep_start = re.match(r"^dependencies\s*=\s*\[(.*)$", line)
+            if dep_start:
+                rest = dep_start.group(1)
+                chunk, closed = _slice_until_unquoted_close_bracket(rest)
+                if closed:
+                    for m in _TOML_QUOTED_STR_RE.finditer(chunk):
+                        lit = m.group(1) if m.group(1) is not None else m.group(2)
+                        pkg = _norm_dep_pkg(lit)
+                        if pkg:
+                            deps.add(pkg)
+                else:
+                    in_project_deps = True
+                    deps_buf = [chunk]
+        elif section == "tool.poetry.dependencies":
+            kv = re.match(r'^([A-Za-z0-9_.-]+|"[^"]+"|\'[^\']+\')\s*=\s*(.*)$', line)
+            if kv:
+                raw_key = kv.group(1).strip("\"'")
+                rhs = kv.group(2)
+                if raw_key.lower() != "python":
+                    pkg = _norm_dep_pkg(raw_key)
+                    if pkg:
+                        deps.add(pkg)
+                poetry_val_depth = max(0, _unquoted_bracket_delta(rhs))
+
+    return len(deps)
+
+
+def _count_pyproject_dependencies(pyproject_raw: str) -> int:
+    if tomllib is not None:
+        try:
+            parsed = tomllib.loads(pyproject_raw)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            deps: Set[str] = set()
+            proj = parsed.get("project")
+            if isinstance(proj, dict) and isinstance(proj.get("dependencies"), list):
+                for item in proj["dependencies"]:
+                    if isinstance(item, str):
+                        pkg = _norm_dep_pkg(item)
+                        if pkg:
+                            deps.add(pkg)
+            tool_tbl = parsed.get("tool")
+            if isinstance(tool_tbl, dict):
+                poetry_tbl = tool_tbl.get("poetry")
+                if isinstance(poetry_tbl, dict) and isinstance(poetry_tbl.get("dependencies"), dict):
+                    for key in poetry_tbl["dependencies"]:
+                        if isinstance(key, str) and key.lower() != "python":
+                            pkg = _norm_dep_pkg(key)
+                            if pkg:
+                                deps.add(pkg)
+            return len(deps)
+    return _count_pyproject_dependencies_fallback(pyproject_raw)
 REQ_LINE_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 
 
@@ -431,24 +598,7 @@ def analyze_manifests_and_red_flags(files: Dict[str, str]) -> Dict[str, Any]:
     pyproject_raw = files.get("pyproject.toml")
     if pyproject_raw:
         ecosystems.append("python")
-        in_deps = False
-        for line in pyproject_raw.splitlines():
-            stripped = line.strip()
-            if not in_deps and re.match(r"^dependencies\s*=\s*\[", stripped):
-                in_deps = True
-                inline = stripped.split("[", 1)[1]
-                for item in inline.split(","):
-                    if PYPROJECT_DEP_LINE_RE.match(item):
-                        dep_count += 1
-                if "]" in inline:
-                    in_deps = False
-                continue
-            if in_deps:
-                if stripped.startswith("]"):
-                    in_deps = False
-                    continue
-                if not stripped.startswith("#") and PYPROJECT_DEP_LINE_RE.match(stripped):
-                    dep_count += 1
+        dep_count += _count_pyproject_dependencies(pyproject_raw)
 
     req_raw = files.get("requirements.txt")
     if req_raw:

@@ -1550,6 +1550,26 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         self.assertEqual(isc_rep["license"]["signal"], "pass")
         self.assertTrue(isc_rep["eligible_for_reuse"])
 
+        # 7. Poetry dependencies and extras brackets `["uvicorn[standard]", ...` are counted accurately
+        extras_toml = (
+            '[project]\nname = "api"\n'
+            'dependencies = ["uvicorn[standard]>=0.30",\n  "fastapi[all]>=0.115",\n  "httpx",\n]\n'
+        )
+        poetry_toml = (
+            '[tool.poetry]\nname = "poetry-mcp"\n\n'
+            '[tool.poetry.dependencies]\n'
+            'python = "^3.10"\n'
+            'fastapi = "^0.115"\n'
+            'uvicorn = {\n  extras = ["standard"],\n  version = "^0.30"\n}\n'
+            'pydantic = "^2.8"\n'
+        )
+        for parser_fn in (
+            inspect_candidate._count_pyproject_dependencies,
+            inspect_candidate._count_pyproject_dependencies_fallback,
+        ):
+            self.assertEqual(parser_fn(extras_toml), 3)
+            self.assertEqual(parser_fn(poetry_toml), 3)
+
     # [P16] Plugin manifests & Lifecycle Hooks (SessionStart inventory + PreToolUse Security Gate)
     def test_plugin_manifests_and_lifecycle_hooks(self) -> None:
         for rel in ("plugin.json", ".claude-plugin/plugin.json", "hooks.json", "hooks/hooks.json"):

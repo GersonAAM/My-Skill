@@ -889,6 +889,11 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         self.assertIs(register_tool.normalize_slug, common.normalize_slug)
         self.assertIs(scan_local.VALID_KINDS, register_tool.VALID_KINDS)
         self.assertIs(scan_local.RegistryCorruptError, register_tool.RegistryCorruptError)
+        self.assertIs(search_external.HTTP_USER_AGENT, common.HTTP_USER_AGENT)
+        self.assertIs(inspect_candidate.HTTP_USER_AGENT, common.HTTP_USER_AGENT)
+        self.assertIs(search_external.http_get_json, common.http_get_json)
+        self.assertIs(inspect_candidate.PIPE_TO_SHELL_RE, common.PIPE_TO_SHELL_RE)
+        self.assertIs(hook_handler.PIPE_TO_SHELL_RE, common.PIPE_TO_SHELL_RE)
         with mock.patch.dict(os.environ, {"AGENT_REGISTRY_HOME": str(self.base)}, clear=False):
             os.environ.pop("AGENT_REGISTRY_FILE", None)
             self.assertEqual(

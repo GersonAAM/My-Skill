@@ -19,9 +19,7 @@ import shutil
 import subprocess
 import sys
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
-from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
@@ -32,8 +30,12 @@ from _common import (  # noqa: E402
     ES_ONLY_STOPWORDS,
     ES_STOPWORDS,
     ES_TO_EN,
+    HTTP_USER_AGENT,
     apply_phrase_replacements,
     fold_accents,
+    github_api_headers,
+    http_get_json,
+    normalize_github_repo_item,
 )
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
@@ -59,7 +61,6 @@ MCP_QUERY_NOISE = set(EN_STOPWORDS) | {
 MAX_MCP_QUERY_TERMS = 4
 GITHUB_SEARCH_API = "https://api.github.com/search/repositories"
 MCP_REGISTRY_API = "https://registry.modelcontextprotocol.io/v0/servers"
-HTTP_USER_AGENT = "reuse-guard/1.1 (stdlib-only; +https://github.com/GersonAAM/My-Skill)"
 
 TupleResult = Tuple[int, str, str]
 
@@ -100,31 +101,6 @@ def run_cmd(
         return 124, "", f"Timed out after {timeout_sec}s"
     except OSError as exc:
         return 127, "", str(exc)
-
-
-def http_get_json(
-    url: str,
-    timeout_sec: int,
-    headers: Optional[Dict[str, str]] = None,
-) -> Tuple[Optional[Any], Optional[str]]:
-    """Zero-dependency stdlib HTTPS JSON reader; returns (parsed_json, error_message)."""
-    req_headers = {
-        "Accept": "application/json",
-        "User-Agent": HTTP_USER_AGENT,
-    }
-    if headers:
-        req_headers.update(headers)
-    req = Request(url, headers=req_headers, method="GET")
-    try:
-        with urlopen(req, timeout=max(1, timeout_sec)) as resp:
-            raw = resp.read(524288).decode("utf-8", errors="replace")
-        return json.loads(raw), None
-    except HTTPError as exc:
-        return None, f"HTTP {exc.code}: {exc.reason}"
-    except URLError as exc:
-        return None, f"Network unavailable: {exc.reason}"
-    except (OSError, ValueError) as exc:
-        return None, str(exc)
 
 
 def _skill_id_at_line_start(line_without_urls: str) -> Optional[str]:
@@ -324,13 +300,7 @@ def _search_github_rest_fallback(
     if sort_by in ("stars", "updated"):
         params["sort"] = sort_by
     url = f"{GITHUB_SEARCH_API}?{urlencode(params)}"
-
-    headers: Dict[str, str] = {"Accept": "application/vnd.github+json"}
-    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-
-    data, err = http_get_json(url, timeout_sec=timeout_sec, headers=headers)
+    data, err = http_get_json(url, timeout_sec=timeout_sec, headers=github_api_headers())
     if err or not isinstance(data, dict):
         return {
             "available": False,
@@ -344,27 +314,10 @@ def _search_github_rest_fallback(
 
     repos: List[Dict[str, Any]] = []
     for item in raw_items:
-        if not isinstance(item, dict):
+        mapped = normalize_github_repo_item(item, include_archived=include_archived)
+        if mapped is None:
             continue
-        if item.get("archived") and not include_archived:
-            continue
-        lic_obj = item.get("license")
-        license_key = "NONE"
-        if isinstance(lic_obj, dict):
-            raw_spdx = str(lic_obj.get("spdx_id") or lic_obj.get("key") or "NONE")
-            license_key = "NONE" if raw_spdx == "NOASSERTION" else raw_spdx
-        pushed_raw = str(item.get("pushed_at") or "")
-        pushed_date = pushed_raw[:10] if len(pushed_raw) >= 10 else pushed_raw
-        repos.append(
-            {
-                "repo": str(item.get("full_name") or ""),
-                "stars": int(item.get("stargazers_count", 0) or 0),
-                "license": license_key,
-                "pushed": pushed_date,
-                "url": str(item.get("html_url") or ""),
-                "description": " ".join(str(item.get("description") or "").split())[:140],
-            }
-        )
+        repos.append(mapped)
         if len(repos) >= limit:
             break
 
@@ -456,28 +409,10 @@ def search_github_repos(
 
     repos: List[Dict[str, Any]] = []
     for item in raw_items:
-        if not isinstance(item, dict):
+        mapped = normalize_github_repo_item(item, include_archived=include_archived)
+        if mapped is None:
             continue
-        if item.get("isArchived") and not include_archived:
-            continue
-        lic_obj = item.get("license")
-        license_key = "NONE"
-        if isinstance(lic_obj, dict):
-            raw_lic = str(lic_obj.get("key") or lic_obj.get("name") or "").strip()
-            if raw_lic and raw_lic.upper() not in ("NONE", "NOASSERTION"):
-                license_key = raw_lic
-        pushed_raw = str(item.get("pushedAt", ""))
-        pushed_date = pushed_raw[:10] if len(pushed_raw) >= 10 else pushed_raw
-        repos.append(
-            {
-                "repo": item.get("fullName", ""),
-                "stars": int(item.get("stargazersCount", 0) or 0),
-                "license": license_key,
-                "pushed": pushed_date,
-                "url": item.get("url", ""),
-                "description": " ".join(str(item.get("description") or "").split())[:140],
-            }
-        )
+        repos.append(mapped)
         if len(repos) >= limit:
             break
 

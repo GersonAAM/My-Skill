@@ -30,6 +30,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from _common import (  # noqa: E402
+    PIPE_TO_SHELL_RE,
     VALID_KINDS,
     RegistryCorruptError,
     read_registry_document,

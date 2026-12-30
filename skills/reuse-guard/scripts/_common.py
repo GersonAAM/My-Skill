@@ -13,9 +13,23 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
 import unicodedata
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlsplit
+from urllib.request import Request, urlopen
 
 SCHEMA_VERSION = 1
+HTTP_USER_AGENT = "reuse-guard/1.1 (stdlib-only; +https://github.com/GersonAAM/My-Skill)"
+PIPE_TO_SHELL_RE = re.compile(
+    r"\b(?:curl|wget)\b[^\n|]{0,160}\|\s*(?:sudo\s+(?:-[A-Za-z]+\s+)*)?(?:(?:ba|z|da|k|a)?sh|python3?|node|perl|ruby)\b|"
+    r"\b(?:ba|z)?sh\s+<\(\s*(?:curl|wget)\b|"
+    r"\b(?:ba|z)?sh\s+-c\s+[\"']?\$\(\s*(?:curl|wget)\b|"
+    r"\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]{0,160}\|\s*(?:iex|invoke-expression)\b",
+    re.IGNORECASE,
+)
+BASE64_EXEC_SHELL_RE = re.compile(
+    r"\bbase64\s+(?:-d|--decode|-D)\b[^\n|]{0,120}\|\s*(?:sudo\s+(?:-[A-Za-z]+\s+)*)?(?:(?:ba|z|da|k|a)?sh|python3?|node|perl|ruby|eval)\b",
+    re.IGNORECASE,
+)
 VALID_KINDS: Tuple[str, ...] = ("mcp", "skill", "script", "cli", "workflow")
 VALID_ORIGINS: Tuple[str, ...] = ("built", "installed", "forked")
 
@@ -484,3 +498,139 @@ def apply_phrase_replacements(folded_lower: str) -> str:
     for pattern, replacement in PHRASE_REPLACEMENTS:
         folded_lower = pattern.sub(replacement, folded_lower)
     return folded_lower
+
+
+def http_get_json(
+    url: str,
+    timeout_sec: int,
+    headers: Optional[Dict[str, str]] = None,
+    max_bytes: int = 524288,
+) -> Tuple[Optional[Any], Optional[str]]:
+    """Zero-dependency stdlib HTTPS JSON reader; returns `(parsed_json, error_message)`."""
+    req_headers = {
+        "Accept": "application/json",
+        "User-Agent": HTTP_USER_AGENT,
+    }
+    if headers:
+        req_headers.update(headers)
+    req = Request(url, headers=req_headers, method="GET")
+    try:
+        with urlopen(req, timeout=max(1, timeout_sec)) as resp:
+            raw = resp.read(max_bytes).decode("utf-8", errors="replace")
+        return json.loads(raw), None
+    except HTTPError as exc:
+        return None, f"HTTP {exc.code}: {exc.reason}"
+    except URLError as exc:
+        return None, f"Network unavailable: {exc.reason}"
+    except (OSError, ValueError) as exc:
+        return None, str(exc)
+
+
+def github_api_headers() -> Dict[str, str]:
+    headers: Dict[str, str] = {"Accept": "application/vnd.github+json"}
+    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def normalize_github_repo_item(
+    item: Any,
+    include_archived: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Normalize a GitHub repo object from either REST API (snake_case) or `gh search repos` (camelCase)."""
+    if not isinstance(item, dict):
+        return None
+    is_archived = bool(item.get("archived") or item.get("isArchived"))
+    if is_archived and not include_archived:
+        return None
+    lic_obj = item.get("license")
+    license_key = "NONE"
+    if isinstance(lic_obj, dict):
+        raw_lic = str(
+            lic_obj.get("spdx_id")
+            or lic_obj.get("spdxId")
+            or lic_obj.get("key")
+            or lic_obj.get("name")
+            or ""
+        ).strip()
+        if raw_lic and raw_lic.upper() not in ("NONE", "NOASSERTION"):
+            license_key = raw_lic
+    pushed_raw = str(item.get("pushed_at") or item.get("pushedAt") or "")
+    pushed_date = pushed_raw[:10] if len(pushed_raw) >= 10 else pushed_raw
+    full_name = str(item.get("full_name") or item.get("fullName") or "")
+    stars = int(item.get("stargazers_count") or item.get("stargazersCount") or 0)
+    html_url = str(item.get("html_url") or item.get("url") or "")
+    desc = " ".join(str(item.get("description") or "").split())[:140]
+    return {
+        "repo": full_name,
+        "stars": stars,
+        "license": license_key,
+        "pushed": pushed_date,
+        "url": html_url,
+        "description": desc,
+    }
+
+
+def build_candidate_audit_report(
+    *,
+    source: str,
+    candidate: str,
+    license_info: Dict[str, str],
+    maintenance_info: Dict[str, Any],
+    manifest_audit: Dict[str, Any],
+    files: Dict[str, str],
+    read_errors: List[str],
+    extra_metadata: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Assemble the unified Security Gate audit payload for local, GitHub, or package targets."""
+    sec_signal = str(manifest_audit["security_signal"])
+    red_flags = list(manifest_audit["red_flags"])
+    blockers: List[str] = []
+
+    if license_info.get("signal") == "blocker":
+        blockers.append(license_info["detail"])
+    if maintenance_info.get("signal") == "blocker":
+        blockers.append(str(maintenance_info["detail"]))
+    blockers.extend(f for f in red_flags if f.startswith("BLOCKER:"))
+
+    if read_errors:
+        if sec_signal != "blocker":
+            sec_signal = "unknown"
+        err_summary = f"Incomplete audit: failed to read {', '.join(read_errors[:3])}"
+        if len(read_errors) > 3:
+            err_summary += f" (+{len(read_errors) - 3} more)"
+        red_flags.append(f"UNKNOWN: {err_summary}")
+        blockers.append(err_summary)
+
+    report: Dict[str, Any] = {
+        "status": "ok",
+        "source": source,
+        "candidate": candidate,
+    }
+    if extra_metadata:
+        report.update(extra_metadata)
+    report.update(
+        {
+            "license": license_info,
+            "maintenance": maintenance_info,
+            "footprint": {
+                "ecosystems": manifest_audit["ecosystems"],
+                "direct_dependencies": manifest_audit["direct_dependencies"],
+                "signal": "unknown"
+                if (read_errors and not files)
+                else manifest_audit["footprint_signal"],
+                "detail": manifest_audit["footprint_detail"],
+            },
+            "security": {
+                "signal": sec_signal,
+                "red_flags": red_flags,
+            },
+            "inspected_files": sorted(files.keys()),
+            "eligible_for_reuse": len(blockers) == 0 and not read_errors,
+            "blockers": blockers,
+        }
+    )
+    if read_errors:
+        report["read_errors"] = read_errors
+    return report

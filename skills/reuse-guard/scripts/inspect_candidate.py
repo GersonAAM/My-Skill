@@ -24,22 +24,27 @@ from pathlib import Path
 import re
 import sys
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from urllib.request import Request, urlopen
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-from _common import abs_path  # noqa: E402
+from _common import (  # noqa: E402
+    BASE64_EXEC_SHELL_RE,
+    HTTP_USER_AGENT,
+    PIPE_TO_SHELL_RE,
+    abs_path,
+    build_candidate_audit_report,
+    github_api_headers,
+    http_get_json,
+)
 
 try:
     import tomllib  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - Python < 3.11
     tomllib = None  # type: ignore[assignment]
 
-HTTP_USER_AGENT = "reuse-guard/1.1 (stdlib-only; +https://github.com/GersonAAM/My-Skill)"
 MAX_INSPECT_BYTES = 131072
 
 PERMISSIVE_LICENSES: Set[str] = {
@@ -90,17 +95,6 @@ INSTALL_LIFECYCLE_KEYS = ("preinstall", "install", "postinstall")
 SUSPICIOUS_HOOK_RE = re.compile(
     r"\b(?:curl|wget|powershell|pwsh|invoke-webrequest|invoke-expression|iex|"
     r"nc|ncat|bash\s+-c|sh\s+-c|node\s+-e|python3?\s+-c|base64|atob|eval)\b",
-    re.IGNORECASE,
-)
-PIPE_TO_SHELL_RE = re.compile(
-    r"\b(?:curl|wget)\b[^\n|]{0,160}\|\s*(?:sudo\s+(?:-[A-Za-z]+\s+)*)?(?:(?:ba|z|da|k|a)?sh|python3?|node|perl|ruby)\b|"
-    r"\b(?:ba|z)?sh\s+<\(\s*(?:curl|wget)\b|"
-    r"\b(?:ba|z)?sh\s+-c\s+[\"']?\$\(\s*(?:curl|wget)\b|"
-    r"\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]{0,160}\|\s*(?:iex|invoke-expression)\b",
-    re.IGNORECASE,
-)
-BASE64_EXEC_SHELL_RE = re.compile(
-    r"\bbase64\s+(?:-d|--decode|-D)\b[^\n|]{0,120}\|\s*(?:sudo\s+(?:-[A-Za-z]+\s+)*)?(?:(?:ba|z|da|k|a)?sh|python3?|node|perl|ruby|eval)\b",
     re.IGNORECASE,
 )
 IGNORED_SCRIPT_SUFFIXES = (
@@ -823,24 +817,12 @@ def analyze_manifests_and_red_flags(files: Dict[str, str]) -> Dict[str, Any]:
 
 
 def _github_get_json(url: str, timeout_sec: int) -> Tuple[Optional[Any], Optional[str]]:
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "User-Agent": HTTP_USER_AGENT,
-    }
-    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    req = Request(url, headers=headers, method="GET")
-    try:
-        with urlopen(req, timeout=max(1, timeout_sec)) as resp:
-            raw = resp.read(MAX_INSPECT_BYTES * 2).decode("utf-8", errors="replace")
-        return json.loads(raw), None
-    except HTTPError as exc:
-        return None, f"HTTP {exc.code}: {exc.reason}"
-    except URLError as exc:
-        return None, f"Network unavailable: {exc.reason}"
-    except (OSError, ValueError) as exc:
-        return None, str(exc)
+    return http_get_json(
+        url,
+        timeout_sec=timeout_sec,
+        headers=github_api_headers(),
+        max_bytes=MAX_INSPECT_BYTES * 2,
+    )
 
 
 def _fetch_github_file(
@@ -1010,45 +992,21 @@ def inspect_local_directory(target_dir: Path) -> Dict[str, Any]:
 
     lic_sig, lic_detail = classify_license(license_spdx)
     manifest_audit = analyze_manifests_and_red_flags(files)
-    sec_signal = manifest_audit["security_signal"]
-    red_flags = list(manifest_audit["red_flags"])
-    blockers: List[str] = []
-    if lic_sig == "blocker":
-        blockers.append(lic_detail)
-    blockers.extend(f for f in red_flags if f.startswith("BLOCKER:"))
-    if read_errors:
-        if sec_signal != "blocker":
-            sec_signal = "unknown"
-        err_summary = f"Incomplete audit: failed to read {', '.join(read_errors[:3])}"
-        if len(read_errors) > 3:
-            err_summary += f" (+{len(read_errors) - 3} more)"
-        red_flags.append(f"UNKNOWN: {err_summary}")
-        blockers.append(err_summary)
-
-    report: Dict[str, Any] = {
-        "status": "ok",
-        "source": "local",
-        "candidate": target_dir.name,
-        "path": str(target_dir),
-        "license": {"spdx": license_spdx, "signal": lic_sig, "detail": lic_detail},
-        "maintenance": {"pushed": "", "archived": False, "signal": "pass", "detail": "Local directory."},
-        "footprint": {
-            "ecosystems": manifest_audit["ecosystems"],
-            "direct_dependencies": manifest_audit["direct_dependencies"],
-            "signal": "unknown" if (read_errors and not files) else manifest_audit["footprint_signal"],
-            "detail": manifest_audit["footprint_detail"],
+    return build_candidate_audit_report(
+        source="local",
+        candidate=target_dir.name,
+        license_info={"spdx": license_spdx, "signal": lic_sig, "detail": lic_detail},
+        maintenance_info={
+            "pushed": "",
+            "archived": False,
+            "signal": "pass",
+            "detail": "Local directory.",
         },
-        "security": {
-            "signal": sec_signal,
-            "red_flags": red_flags,
-        },
-        "inspected_files": sorted(files.keys()),
-        "eligible_for_reuse": len(blockers) == 0 and not read_errors,
-        "blockers": blockers,
-    }
-    if read_errors:
-        report["read_errors"] = read_errors
-    return report
+        manifest_audit=manifest_audit,
+        files=files,
+        read_errors=read_errors,
+        extra_metadata={"path": str(target_dir)},
+    )
 
 
 def inspect_github_repo(
@@ -1191,23 +1149,6 @@ def inspect_github_repo(
     lic_sig, lic_detail = classify_license(raw_spdx)
     maint_sig, maint_detail = classify_maintenance(pushed_raw, is_archived)
     manifest_audit = analyze_manifests_and_red_flags(files)
-    sec_signal = manifest_audit["security_signal"]
-    red_flags = list(manifest_audit["red_flags"])
-
-    blockers: List[str] = []
-    if lic_sig == "blocker":
-        blockers.append(lic_detail)
-    if maint_sig == "blocker":
-        blockers.append(maint_detail)
-    blockers.extend(f for f in red_flags if f.startswith("BLOCKER:"))
-    if read_errors:
-        if sec_signal != "blocker":
-            sec_signal = "unknown"
-        err_summary = f"Incomplete audit: failed to read {', '.join(read_errors[:3])}"
-        if len(read_errors) > 3:
-            err_summary += f" (+{len(read_errors) - 3} more)"
-        red_flags.append(f"UNKNOWN: {err_summary}")
-        blockers.append(err_summary)
 
     if subskill:
         label = f"{owner}/{repo}@{subskill}"
@@ -1215,37 +1156,26 @@ def inspect_github_repo(
         label = f"{owner}/{repo}/{subpath}"
     else:
         label = f"{owner}/{repo}"
-    report: Dict[str, Any] = {
-        "status": "ok",
-        "source": "github",
-        "candidate": label,
-        "url": html_url,
-        "stars": stars,
-        "description": " ".join(str(meta.get("description") or "").split())[:160],
-        "license": {"spdx": raw_spdx, "signal": lic_sig, "detail": lic_detail},
-        "maintenance": {
+
+    return build_candidate_audit_report(
+        source="github",
+        candidate=label,
+        license_info={"spdx": raw_spdx, "signal": lic_sig, "detail": lic_detail},
+        maintenance_info={
             "pushed": pushed_date,
             "archived": is_archived,
             "signal": maint_sig,
             "detail": maint_detail,
         },
-        "footprint": {
-            "ecosystems": manifest_audit["ecosystems"],
-            "direct_dependencies": manifest_audit["direct_dependencies"],
-            "signal": "unknown" if (read_errors and not files) else manifest_audit["footprint_signal"],
-            "detail": manifest_audit["footprint_detail"],
+        manifest_audit=manifest_audit,
+        files=files,
+        read_errors=read_errors,
+        extra_metadata={
+            "url": html_url,
+            "stars": stars,
+            "description": " ".join(str(meta.get("description") or "").split())[:160],
         },
-        "security": {
-            "signal": sec_signal,
-            "red_flags": red_flags,
-        },
-        "inspected_files": sorted(files.keys()),
-        "eligible_for_reuse": len(blockers) == 0 and not read_errors,
-        "blockers": blockers,
-    }
-    if read_errors:
-        report["read_errors"] = read_errors
-    return report
+    )
 
 
 def format_markdown_proposal(report: Dict[str, Any]) -> str:

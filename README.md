@@ -145,7 +145,11 @@ My-Skill/
 │       │   └── decision-matrix.md         # Functional fit rubric & Security Gate checklist
 │       └── scripts/
 │           ├── _common.py                 # Shared slug/tag/HTTP/secret/EN-ES helpers
-│           ├── _discovery.py              # Cross-OS registry, MCP, skill & plugin discovery
+│           ├── _discovery.py              # Cross-OS registry, skill & plugin discovery
+│           ├── _discovery_mcp.py          # MCP JSON/JSONC and TOML config extraction
+│           ├── _hook_shell.py             # Shell pipeline lexing & npm spec helpers
+│           ├── _inspect_packages.py       # npm, PyPI, MCP Registry & OSV.dev audits
+│           ├── _registry_ops.py           # doctor/prune/export/import registry ops
 │           ├── _sanitize.py               # Allowlist URL & MCP command wrapper sanitization
 │           ├── _scoring.py                # Bilingual stemming, noise filtering & fuzzy scoring
 │           ├── scan_local.py              # Local Phase 1 scanner CLI entrypoint
@@ -154,7 +158,9 @@ My-Skill/
 │           ├── register_tool.py           # Locked atomic upsert/touch/doctor/prune/export/import
 │           └── hook_handler.py            # Fast SessionStart inventory & PreToolUse Security Gate hook
 └── tests/
-    └── test_reuse_guard.py                # 56-test zero-dependency unittest suite
+    ├── _helpers.py                        # Shared module loader and repo constants
+    ├── test_core.py                       # Core discovery, security, AST & CLI tests
+    └── test_regressions.py                # Regression, package audit & lifecycle hook tests (56 total)
 ```
 
 ---

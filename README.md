@@ -86,7 +86,7 @@ AI coding assistants lack persistent cross-project memory of the scripts, skills
   - **Installed Skills & Manifests:** Discovers `SKILL.md` directories plus `.agents/skills.json` and `plugins.json` manifests (supporting `entries`, `inherits`, `include_only`, and `exclude`), scoping proprietary IDE built-in skills via `--client`.
 - **Zero External Dependencies (True Python 3.8+):** Pure standard library across all scripts (`scan_local.py`, `search_external.py`, `inspect_candidate.py`, `register_tool.py`, `hook_handler.py`).
 - **Resilient External Search (`search_external.py`):** Discovers locally cached `skills` binaries without 15-second `npx` hangs, queries `gh search repos` with automatic **stdlib `urllib.request` fallback to GitHub's REST API** when `gh` is absent or unauthenticated, queries the **Official MCP Registry** (`registry.modelcontextprotocol.io`), and translates Spanish queries to English automatically.
-- **Static Security Gate Auditor (`inspect_candidate.py`):** Audits external GitHub repositories or local directories without cloning or running code—checking SPDX license compatibility, `pushedAt` recency, direct dependency counts, and `preinstall`/`postinstall`, `setup.py`, or `curl | sh` red flags.
+- **Static Security Gate Auditor (`inspect_candidate.py`):** Audits external GitHub repositories, local directories, and **npm, PyPI, or Official MCP Registry packages** without cloning or running code—checking SPDX license compatibility, `pushedAt` recency, repository ownership, exact version pinning, OSV.dev CVEs, direct dependency counts, and `preinstall`/`postinstall`, `setup.py`, or `curl | sh` red flags.
 - **Full Registry Lifecycle (`register_tool.py`):** Cross-process locked atomic upserts, `--touch` reuse telemetry, `--doctor` health checks, `--prune` broken-path cleanup, `--import-discovered` bootstrap, and `--export` / `--import-file` portable `$AGENT_REGISTRY_HOME` dotfiles sync.
 
 ---
@@ -154,7 +154,7 @@ My-Skill/
 │           ├── register_tool.py           # Locked atomic upsert/touch/doctor/prune/export/import
 │           └── hook_handler.py            # Fast SessionStart inventory & PreToolUse Security Gate hook
 └── tests/
-    └── test_reuse_guard.py                # 41-test zero-dependency unittest suite
+    └── test_reuse_guard.py                # 56-test zero-dependency unittest suite
 ```
 
 ---

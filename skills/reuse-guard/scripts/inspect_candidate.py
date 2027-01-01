@@ -1184,6 +1184,42 @@ def inspect_github_repo(
 
         if "SKILL.md" in files and "" not in skill_dirs_to_scan:
             skill_dirs_to_scan.append("")
+    elif not subpath:
+        if "SKILL.md" in files:
+            skill_dirs_to_scan.append("")
+        # Mirror inspect_local_directory: discover nested skills in multi-skill repos
+        discovered_skill_dirs: List[str] = []
+        max_multi_skills = MAX_SKILL_SCRIPTS
+        for parent_rel in ("skills", ".claude/skills", ".agents/skills"):
+            url = f"https://api.github.com/repos/{quote(owner)}/{quote(repo)}/contents/{quote(parent_rel, safe='/')}"
+            if ref:
+                url += f"?ref={quote(ref)}"
+            data, list_err = _github_get_json(url, timeout_sec=timeout_sec)
+            if list_err:
+                if not list_err.startswith("HTTP 404:"):
+                    read_errors.append(f"{parent_rel}/ ({list_err})")
+                continue
+            if not isinstance(data, list):
+                continue
+            for item in data:
+                if not isinstance(item, dict) or item.get("type") != "dir":
+                    continue
+                name = str(item.get("name") or "")
+                rel = str(item.get("path") or "").strip("/")
+                if not name or not rel or name.startswith("."):
+                    continue
+                if len(discovered_skill_dirs) >= max_multi_skills:
+                    read_errors.append(
+                        f"{parent_rel}/ (truncated after {max_multi_skills} skills; remaining skills not audited)"
+                    )
+                    break
+                discovered_skill_dirs.append(rel)
+        if discovered_skill_dirs:
+            md_paths = [f"{sdir}/SKILL.md" for sdir in discovered_skill_dirs]
+            _consume_fetch_batch(md_paths)
+            for sdir in discovered_skill_dirs:
+                if f"{sdir}/SKILL.md" in files and sdir not in skill_dirs_to_scan:
+                    skill_dirs_to_scan.append(sdir)
     elif "SKILL.md" in files:
         skill_dirs_to_scan.append("")
 

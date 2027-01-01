@@ -184,6 +184,21 @@ def _split_shell_pipelines(
                 buf.append(command_line[i:next_i])
                 i = next_i
                 continue
+            if ch == "`":
+                inner_chars: List[str] = []
+                j = i + 1
+                while j < n and command_line[j] != "`":
+                    if command_line[j] == "\\" and j + 1 < n:
+                        inner_chars.append(command_line[j + 1])
+                        j += 2
+                    else:
+                        inner_chars.append(command_line[j])
+                        j += 1
+                cmd_subs.append("".join(inner_chars))
+                end_j = j + 1 if j < n else n
+                buf.append(command_line[i:end_j])
+                i = end_j
+                continue
             buf.append(ch)
             if ch == '"':
                 in_double = False
@@ -230,6 +245,21 @@ def _split_shell_pipelines(
             cmd_subs.append(inner)
             buf.append(command_line[i:next_i])
             i = next_i
+            continue
+        if ch == "`":
+            inner_chars = []
+            j = i + 1
+            while j < n and command_line[j] != "`":
+                if command_line[j] == "\\" and j + 1 < n:
+                    inner_chars.append(command_line[j + 1])
+                    j += 2
+                else:
+                    inner_chars.append(command_line[j])
+                    j += 1
+            cmd_subs.append("".join(inner_chars))
+            end_j = j + 1 if j < n else n
+            buf.append(command_line[i:end_j])
+            i = end_j
             continue
         if ch in (";", "\n"):
             flush_segment(end_pipeline=True)
@@ -282,7 +312,7 @@ def _shlex_tokens(segment: str) -> List[str]:
 
 
 def _unwrap_segment(tokens: List[str]) -> Tuple[List[str], Optional[str]]:
-    """Strip leading env assignments and command wrappers (`sudo`, `env`, `command`, `nohup`).
+    """Strip leading shell keywords, env assignments, and command wrappers.
 
     Returns `(unwrapped_tokens, optional_nested_env_S_string)`.
     """
@@ -290,6 +320,9 @@ def _unwrap_segment(tokens: List[str]) -> Tuple[List[str], Optional[str]]:
     n = len(tokens)
     while idx < n:
         tok = tokens[idx]
+        if tok in ("!", "{", "then", "else", "elif", "if", "while", "until", "do"):
+            idx += 1
+            continue
         if ENV_ASSIGN_RE.match(tok):
             idx += 1
             continue
@@ -302,6 +335,102 @@ def _unwrap_segment(tokens: List[str]) -> Tuple[List[str], Optional[str]]:
                     idx += 1
                     break
                 if flag in ("-u", "-g", "-C", "-D", "-R", "-T", "-h", "-p"):
+                    idx += 2
+                    continue
+                if flag.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            continue
+        if bname == "doas":
+            idx += 1
+            while idx < n:
+                flag = tokens[idx]
+                if flag == "--":
+                    idx += 1
+                    break
+                if flag in ("-u", "-C", "-a"):
+                    idx += 2
+                    continue
+                if flag.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            continue
+        if bname == "exec":
+            idx += 1
+            while idx < n:
+                flag = tokens[idx]
+                if flag == "--":
+                    idx += 1
+                    break
+                if flag == "-a":
+                    idx += 2
+                    continue
+                if flag.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            continue
+        if bname == "timeout":
+            idx += 1
+            while idx < n:
+                flag = tokens[idx]
+                if flag == "--":
+                    idx += 1
+                    break
+                if flag in ("-k", "--kill-after", "-s", "--signal"):
+                    idx += 2
+                    continue
+                if flag.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            if idx < n:
+                # Skip duration positional argument (e.g. `30`, `5s`, `1m`)
+                idx += 1
+            continue
+        if bname == "stdbuf":
+            idx += 1
+            while idx < n:
+                flag = tokens[idx]
+                if flag == "--":
+                    idx += 1
+                    break
+                if flag in ("-i", "-o", "-e", "--input", "--output", "--error"):
+                    idx += 2
+                    continue
+                if flag.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            continue
+        if bname == "xargs":
+            idx += 1
+            while idx < n:
+                flag = tokens[idx]
+                if flag == "--":
+                    idx += 1
+                    break
+                if flag in (
+                    "-a",
+                    "--arg-file",
+                    "-d",
+                    "--delimiter",
+                    "-E",
+                    "-e",
+                    "-I",
+                    "-i",
+                    "-L",
+                    "-l",
+                    "-n",
+                    "--max-args",
+                    "-P",
+                    "--max-procs",
+                    "-s",
+                    "--max-chars",
+                    "--process-slot-var",
+                ):
                     idx += 2
                     continue
                 if flag.startswith("-"):

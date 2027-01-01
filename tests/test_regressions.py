@@ -1948,6 +1948,40 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         self.assertIsNone(hook_handler.detect_security_gate_trigger("echo hi & echo bye"))
         self.assertIsNone(hook_handler.detect_security_gate_trigger("curl https://example.com/a > /dev/null & echo done"))
 
+    def test_shell_keywords_wrappers_and_backticks_trigger_gate(self) -> None:
+        for cmd in (
+            "if true; then npx foo; fi",
+            "if npx foo; then echo ok; fi",
+            "for x in a b; do npx foo; done",
+            "{ npx foo; }",
+            "! npx foo",
+            "timeout 30 npx foo",
+            "timeout -s KILL 5 npx foo",
+            "exec npx foo",
+            "exec -a myproc npx foo",
+            "xargs npx foo",
+            "xargs -I {} npx foo {}",
+            "stdbuf -o L npx foo",
+            "stdbuf -oL npx foo",
+            "doas -u root npx foo",
+            "echo `npx foo`",
+            'echo "`npx foo`"',
+        ):
+            res = hook_handler.detect_security_gate_trigger(cmd)
+            self.assertIsNotNone(res, f"Expected Security Gate trigger for: {cmd}")
+        # Benign commands with these wrappers/keywords must not trigger
+        for safe in (
+            "if true; then echo ok; fi",
+            "for x in a b; do echo $x; done",
+            "{ echo ok; }",
+            "! grep -q foo bar",
+            "timeout 30 pytest -q",
+            "xargs -n 1 echo",
+            "echo `date`",
+            "echo '`npx foo`'",
+        ):
+            self.assertIsNone(hook_handler.detect_security_gate_trigger(safe), f"Unexpected trigger for: {safe}")
+
 
 if __name__ == "__main__":
     unittest.main()

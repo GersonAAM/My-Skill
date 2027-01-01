@@ -170,6 +170,46 @@ _SETUP_SUSPICIOUS_IMPORT_PREFIXES = (
 )
 
 
+def _collect_import_aliases(tree: ast.AST) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Build `(mod_aliases, sym_aliases)` maps from `import` and `from ... import` nodes."""
+    mod_aliases: Dict[str, str] = {}
+    sym_aliases: Dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                mod_aliases[bound] = alias.name if alias.asname else bound
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            mod = node.module
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                sym_aliases[bound] = f"{mod}.{alias.name}"
+    return mod_aliases, sym_aliases
+
+
+def _resolve_call_name(
+    node: ast.Call,
+    mod_aliases: Dict[str, str],
+    sym_aliases: Dict[str, str],
+) -> str:
+    """Resolve an `ast.Call` target name using collected module/symbol import aliases."""
+    if isinstance(node.func, ast.Name):
+        fname = node.func.id
+        return sym_aliases.get(fname, fname)
+    if isinstance(node.func, ast.Attribute):
+        parts: List[str] = [node.func.attr]
+        cur: ast.AST = node.func.value
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            root = sym_aliases.get(cur.id) or mod_aliases.get(cur.id, cur.id)
+            parts.append(root)
+            return ".".join(reversed(parts))
+        return node.func.attr
+    return ""
+
+
 def _analyze_setup_py(setup_raw: str) -> Tuple[List[str], List[str]]:
     """Return `(blocker_calls, caution_imports)` found in setup.py using AST alias resolution."""
     try:
@@ -178,26 +218,18 @@ def _analyze_setup_py(setup_raw: str) -> Tuple[List[str], List[str]]:
         hits = sorted(set(SETUP_PY_EXEC_RE.findall(setup_raw)))
         return hits, []
 
-    mod_aliases: Dict[str, str] = {}
-    sym_aliases: Dict[str, str] = {}
+    mod_aliases, sym_aliases = _collect_import_aliases(tree)
     suspicious_imports: Set[str] = set()
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                bound = alias.asname or alias.name.split(".", 1)[0]
-                if alias.asname:
-                    mod_aliases[bound] = alias.name
-                else:
-                    mod_aliases[bound] = bound
                 if alias.name.startswith(_SETUP_SUSPICIOUS_IMPORT_PREFIXES):
                     suspicious_imports.add(alias.name)
         elif isinstance(node, ast.ImportFrom) and node.module:
             mod = node.module
             for alias in node.names:
-                bound = alias.asname or alias.name
                 full = f"{mod}.{alias.name}"
-                sym_aliases[bound] = full
                 if full in _SETUP_DANGEROUS_TARGETS or mod.startswith(_SETUP_SUSPICIOUS_IMPORT_PREFIXES):
                     suspicious_imports.add(full)
 
@@ -205,21 +237,9 @@ def _analyze_setup_py(setup_raw: str) -> Tuple[List[str], List[str]]:
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        resolved = ""
-        if isinstance(node.func, ast.Name):
-            fname = node.func.id
-            resolved = sym_aliases.get(fname, fname)
-        elif isinstance(node.func, ast.Attribute):
-            parts: List[str] = [node.func.attr]
-            cur: ast.AST = node.func.value
-            while isinstance(cur, ast.Attribute):
-                parts.append(cur.attr)
-                cur = cur.value
-            if isinstance(cur, ast.Name):
-                root = sym_aliases.get(cur.id) or mod_aliases.get(cur.id, cur.id)
-                parts.append(root)
-                resolved = ".".join(reversed(parts))
-            elif node.func.attr == "connect":
+        resolved = _resolve_call_name(node, mod_aliases, sym_aliases)
+        if isinstance(node.func, ast.Attribute) and not isinstance(node.func.value, (ast.Name, ast.Attribute)):
+            if node.func.attr == "connect":
                 resolved = "socket.connect"
 
         if resolved in _SETUP_DANGEROUS_TARGETS:
@@ -577,18 +597,12 @@ def _audit_python_skill_script(rel_path: str, source: str) -> List[str]:
             )
         return flags
 
+    mod_aliases, sym_aliases = _collect_import_aliases(tree)
     has_b64_or_net = False
     has_dynamic_exec = False
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
-            func_name = ""
-            if isinstance(node.func, ast.Name):
-                func_name = node.func.id
-            elif isinstance(node.func, ast.Attribute):
-                if isinstance(node.func.value, ast.Name):
-                    func_name = f"{node.func.value.id}.{node.func.attr}"
-                else:
-                    func_name = node.func.attr
+            func_name = _resolve_call_name(node, mod_aliases, sym_aliases)
 
             if func_name in ("eval", "exec"):
                 has_dynamic_exec = True
@@ -597,16 +611,13 @@ def _audit_python_skill_script(rel_path: str, source: str) -> List[str]:
                 "base64.b64decode",
                 "urlopen",
                 "request.urlopen",
+                "urllib.request.urlopen",
                 "requests.get",
                 "requests.post",
             ):
                 has_b64_or_net = True
 
-            if func_name in ("os.system", "os.popen", "system", "popen") and (
-                isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "os"
-            ):
+            if func_name in ("os.system", "os.popen"):
                 flags.append(
                     f"BLOCKER: {rel_path} executes arbitrary shell command via `{func_name}`."
                 )

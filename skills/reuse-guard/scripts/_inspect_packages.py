@@ -581,7 +581,7 @@ def inspect_mcp_server(
 ) -> Dict[str, Any]:
     """Audit an entry from the Official MCP Registry, including its backing npm/PyPI package and OSV vulns."""
     get_fn = get_json_fn or http_get_json
-    url = f"{MCP_REGISTRY_API}?{urlencode({'search': server_name, 'limit': '10'})}"
+    url = f"{MCP_REGISTRY_API}?{urlencode({'search': server_name, 'version': 'latest', 'limit': '10'})}"
     data, err = get_fn(url, timeout_sec=timeout_sec)
     if err or not isinstance(data, dict):
         return {

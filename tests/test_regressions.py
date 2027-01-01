@@ -2236,6 +2236,22 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         self.assertEqual(rep["license"]["spdx"], "Apache-2.0")
         self.assertTrue(rep["repo_matches_expected"])
 
+    def test_mcp_registry_queries_pass_version_latest(self) -> None:
+        seen_urls = []
+
+        def fake_get(url: str, timeout_sec: int, headers=None):
+            seen_urls.append(url)
+            return {"servers": []}, None
+
+        with mock.patch.object(inspect_candidate, "http_get_json", side_effect=fake_get):
+            inspect_candidate.inspect_mcp_server("io.github.acme/demo", None, timeout_sec=5)
+        with mock.patch.object(search_external, "http_get_json", side_effect=fake_get):
+            search_external.search_mcp_registry("demo", limit=5, timeout_sec=5)
+
+        self.assertGreaterEqual(len(seen_urls), 2)
+        for u in seen_urls:
+            self.assertIn("version=latest", u, f"Missing version=latest in MCP Registry URL: {u}")
+
 
 if __name__ == "__main__":
     unittest.main()

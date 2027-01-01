@@ -479,7 +479,7 @@ def search_mcp_registry(
     per_req_timeout = min(timeout_sec, 8)
 
     def _fetch_term(term: str) -> Tuple[str, Optional[Any], Optional[str]]:
-        url = f"{MCP_REGISTRY_API}?{urlencode({'search': term, 'limit': per_term_limit})}"
+        url = f"{MCP_REGISTRY_API}?{urlencode({'search': term, 'version': 'latest', 'limit': per_term_limit})}"
         data, err = http_get_json(url, timeout_sec=per_req_timeout)
         return term, data, err
 

@@ -1163,9 +1163,11 @@ def default_discovery_targets(
     )
     roots = project_search_roots(project_dir, home_dir)
     repo_root = roots[-1]
+    resolved_home = abs_path(str(home_dir))
+    project_roots = [r for r in roots if abs_path(str(r)) != resolved_home]
 
     mcp_json_files: List[Tuple[Path, str]] = [
-        (root.joinpath(*rel), "project-mcp") for root in roots for rel in PROJECT_MCP_JSON_RELS
+        (root.joinpath(*rel), "project-mcp") for root in project_roots for rel in PROJECT_MCP_JSON_RELS
     ]
     if env.get("CLAUDE_CONFIG_DIR", "").strip():
         mcp_json_files.append((claude_dir / ".claude.json", "user-mcp"))
@@ -1192,14 +1194,14 @@ def default_discovery_targets(
     )
 
     mcp_toml_files: List[Tuple[Path, str]] = [
-        (root / ".codex" / "config.toml", "project-mcp") for root in roots
+        (root / ".codex" / "config.toml", "project-mcp") for root in project_roots
     ]
     mcp_toml_files.append((codex_dir / "config.toml", "user-mcp"))
 
     skill_dirs: List[Tuple[Path, str]] = [
-        (root.joinpath(*rel), "project-skill") for root in roots for rel in PROJECT_SKILL_RELS
+        (root.joinpath(*rel), "project-skill") for root in project_roots for rel in PROJECT_SKILL_RELS
     ]
-    for root in roots:
+    for root in project_roots:
         for m_rel in PROJECT_SKILL_MANIFEST_RELS:
             m_file = root.joinpath(*m_rel)
             for s_dir in resolve_json_manifest_dirs(m_file, repo_root, home_dir):
@@ -1238,9 +1240,9 @@ def default_discovery_targets(
         )
 
     plugin_roots: List[Tuple[Path, str]] = [
-        (root / ".agents" / "plugins", "project-skill") for root in roots
+        (root / ".agents" / "plugins", "project-skill") for root in project_roots
     ]
-    for root in roots:
+    for root in project_roots:
         for pm_rel in PROJECT_PLUGIN_MANIFEST_RELS:
             pm_file = root.joinpath(*pm_rel)
             for p_dir in resolve_json_manifest_dirs(pm_file, repo_root, home_dir):

@@ -2313,6 +2313,30 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         self.assertEqual(res["skipped_count"], 1)
         self.assertEqual(res["skipped"][0]["name"], "bad-skill")
 
+    def test_scan_from_home_keeps_user_skills_and_mcp_labels(self) -> None:
+        fake_home = self.base / "home"
+        user_skill = fake_home / ".agents" / "skills" / "my-user-skill"
+        user_skill.mkdir(parents=True)
+        (user_skill / "SKILL.md").write_text(
+            "---\nname: my-user-skill\ndescription: Global user skill\n---\n",
+            encoding="utf-8",
+        )
+        claude_skill = fake_home / ".claude" / "skills" / "my-claude-skill"
+        claude_skill.mkdir(parents=True)
+        (claude_skill / "SKILL.md").write_text(
+            "---\nname: my-claude-skill\ndescription: Global Claude skill\n---\n",
+            encoding="utf-8",
+        )
+        codex_cfg = fake_home / ".codex" / "config.toml"
+        codex_cfg.parent.mkdir(parents=True)
+        codex_cfg.write_text('[mcp_servers.demo]\ncommand = "node"\nargs = ["server.js"]\n', encoding="utf-8")
+
+        entries = scan_local.scan_default_targets(fake_home, fake_home, client="all")
+        by_name = {e["name"]: e["source"] for e in entries}
+        self.assertEqual(by_name.get("my-user-skill"), "user-skill")
+        self.assertEqual(by_name.get("my-claude-skill"), "user-skill")
+        self.assertEqual(by_name.get("demo"), "user-mcp")
+
 
 if __name__ == "__main__":
     unittest.main()

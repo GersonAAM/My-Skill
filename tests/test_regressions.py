@@ -2337,6 +2337,29 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         self.assertEqual(by_name.get("my-claude-skill"), "user-skill")
         self.assertEqual(by_name.get("demo"), "user-mcp")
 
+    def test_non_utf8_tools_json_raises_registry_corrupt_and_exits_2(self) -> None:
+        _common_mod = load_script_module("_common", "_common.py")
+        bad_reg = self.base / "bad-tools.json"
+        bad_reg.write_bytes(b"\xff\xfe\x80invalid-utf8")
+
+        with self.assertRaises(_common_mod.RegistryCorruptError):
+            _common_mod.read_registry_document(bad_reg)
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = scan_local.main(["--query", "pdf", "--registry", str(bad_reg)])
+        self.assertEqual(code, 2)
+        payload = json.loads(out.getvalue())
+        self.assertIn("registry_error", payload)
+
+        # Hook must not crash with a traceback on non-UTF-8 tools.json
+        hook_out = hook_handler.build_session_start_response(
+            {"conversationId": "c1", "hookEventName": "SessionStart"},
+            registry_override=str(bad_reg),
+        )
+        self.assertIsInstance(hook_out, dict)
+
 
 if __name__ == "__main__":
     unittest.main()

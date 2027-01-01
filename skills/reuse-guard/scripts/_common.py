@@ -371,7 +371,7 @@ def read_registry_document(registry_path: Path) -> Optional[Dict[str, Any]]:
         )
     try:
         raw = registry_path.read_text(encoding="utf-8-sig")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise RegistryCorruptError(
             f"Corrupt or unreadable registry at '{registry_path}': {exc}"
         ) from exc

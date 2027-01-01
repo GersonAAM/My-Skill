@@ -247,6 +247,10 @@ def _split_shell_pipelines(
                 # `&>` stdout+stderr redirect, not background operator
                 buf.append("&>")
                 i += 2
+            elif buf and buf[-1] in (">", "<"):
+                # fd duplication redirect (`2>&1`, `>&2`, `>&-`, `0<&3`), not background operator
+                buf.append(ch)
+                i += 1
             else:
                 flush_segment(end_pipeline=True)
                 i += 1

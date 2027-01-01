@@ -873,11 +873,17 @@ def _list_github_dir(
     dir_path: str,
     timeout_sec: int,
     ref: Optional[str] = None,
+    _depth: int = 0,
+    _max_items: int = MAX_SKILL_SCRIPTS,
 ) -> Tuple[List[str], Optional[str]]:
-    """List inspectable script files inside a GitHub repository directory.
+    """Recursively list inspectable script files inside a GitHub repository directory.
 
     Returns `(file_paths, error_or_none)`. Missing directories (404) return `([], None)`.
+    If more than `MAX_SKILL_SCRIPTS` scripts exist, returns collected paths alongside a
+    truncation error so the Security Gate fails closed instead of silently skipping files.
     """
+    if _depth > 4:
+        return [], f"{dir_path}/ (max recursion depth exceeded; remaining files not audited)"
     url = f"https://api.github.com/repos/{quote(owner)}/{quote(repo)}/contents/{quote(dir_path, safe='/')}"
     if ref:
         url += f"?ref={quote(ref)}"
@@ -889,19 +895,52 @@ def _list_github_dir(
     if not isinstance(data, list):
         return [], None
     out: List[str] = []
+    subdirs: List[str] = []
+    truncated = False
     for item in data:
-        if not isinstance(item, dict) or item.get("type") != "file":
+        if not isinstance(item, dict):
             continue
+        item_type = item.get("type")
         name = str(item.get("name") or "")
         rel = str(item.get("path") or "").strip("/")
         if not name or not rel or name.startswith("."):
             continue
+        if item_type == "dir":
+            if name == "__pycache__":
+                continue
+            subdirs.append(rel)
+            continue
+        if item_type != "file":
+            continue
         if name.lower().endswith(IGNORED_SCRIPT_SUFFIXES):
             continue
-        out.append(rel)
-        if len(out) >= MAX_SKILL_SCRIPTS:
+        if len(out) >= _max_items:
+            truncated = True
             break
-    return out, None
+        out.append(rel)
+
+    if truncated:
+        return out, f"{dir_path}/ (truncated after {MAX_SKILL_SCRIPTS} scripts; remaining files not audited)"
+
+    errors: List[str] = []
+    for sub in subdirs:
+        remaining = _max_items - len(out)
+        if remaining <= 0:
+            errors.append(f"{dir_path}/ (truncated after {MAX_SKILL_SCRIPTS} scripts; remaining files not audited)")
+            break
+        sub_files, sub_err = _list_github_dir(
+            owner,
+            repo,
+            sub,
+            timeout_sec,
+            ref=ref,
+            _depth=_depth + 1,
+            _max_items=remaining,
+        )
+        out.extend(sub_files)
+        if sub_err:
+            errors.append(sub_err)
+    return out, ("; ".join(errors) if errors else None)
 
 
 def _collect_local_skill_and_script_files(
@@ -909,7 +948,7 @@ def _collect_local_skill_and_script_files(
     files: Dict[str, str],
     read_errors: List[str],
 ) -> None:
-    """Read nested SKILL.md files and skill scripts/ directories under target_dir."""
+    """Read nested SKILL.md files and skill scripts/ trees (recursively) under target_dir."""
     skill_dirs: List[Path] = []
     if (target_dir / "SKILL.md").is_file():
         skill_dirs.append(target_dir)
@@ -940,27 +979,39 @@ def _collect_local_skill_and_script_files(
         scripts_dir = sdir / "scripts"
         if not scripts_dir.is_dir():
             continue
+        rel_sdir = scripts_dir.relative_to(target_dir).as_posix()
+        count = 0
+        truncated = False
         try:
-            entries = sorted(scripts_dir.iterdir())
+            for root, dirnames, filenames in os.walk(scripts_dir):
+                dirnames[:] = sorted(
+                    d for d in dirnames if not d.startswith(".") and d != "__pycache__"
+                )
+                for fname in sorted(filenames):
+                    if fname.startswith(".") or fname.lower().endswith(IGNORED_SCRIPT_SUFFIXES):
+                        continue
+                    entry = Path(root) / fname
+                    if not entry.is_file():
+                        continue
+                    if count >= MAX_SKILL_SCRIPTS:
+                        truncated = True
+                        break
+                    rel_script = entry.relative_to(target_dir).as_posix()
+                    try:
+                        with entry.open("r", encoding="utf-8-sig", errors="replace") as handle:
+                            files[rel_script] = handle.read(MAX_INSPECT_BYTES)
+                    except OSError as exc:
+                        read_errors.append(f"{rel_script} ({exc})")
+                    count += 1
+                if truncated:
+                    break
         except OSError as exc:
-            rel_sdir = scripts_dir.relative_to(target_dir).as_posix()
             read_errors.append(f"{rel_sdir} ({exc})")
             continue
-        count = 0
-        for entry in entries:
-            if not entry.is_file() or entry.name.startswith("."):
-                continue
-            if entry.name.lower().endswith(IGNORED_SCRIPT_SUFFIXES):
-                continue
-            rel_script = entry.relative_to(target_dir).as_posix()
-            try:
-                with entry.open("r", encoding="utf-8-sig", errors="replace") as handle:
-                    files[rel_script] = handle.read(MAX_INSPECT_BYTES)
-            except OSError as exc:
-                read_errors.append(f"{rel_script} ({exc})")
-            count += 1
-            if count >= MAX_SKILL_SCRIPTS:
-                break
+        if truncated:
+            read_errors.append(
+                f"{rel_sdir}/ (truncated after {MAX_SKILL_SCRIPTS} scripts; remaining files not audited)"
+            )
 
 
 def inspect_local_directory(target_dir: Path) -> Dict[str, Any]:
@@ -1142,10 +1193,9 @@ def inspect_github_repo(
         listed, list_err = _list_dir(scripts_dir)
         if list_err is not None:
             read_errors.append(list_err)
-        else:
-            for sp in listed:
-                if sp not in files and sp not in script_paths:
-                    script_paths.append(sp)
+        for sp in listed:
+            if sp not in files and sp not in script_paths:
+                script_paths.append(sp)
     _consume_fetch_batch(script_paths)
 
     lic_sig, lic_detail = classify_license(raw_spdx)

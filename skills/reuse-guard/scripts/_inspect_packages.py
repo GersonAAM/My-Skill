@@ -237,20 +237,36 @@ def inspect_npm_package(
             "error": err or "Could not fetch npm package metadata",
         }
 
-    is_pinned = _is_exact_pinned_version(pinned_version)
+    requested_spec = pinned_version.strip() if pinned_version else ""
+    is_pinned = _is_exact_pinned_version(requested_spec or None)
     dist_tags = data.get("dist-tags") if isinstance(data.get("dist-tags"), dict) else {}
     versions_map = data.get("versions") if isinstance(data.get("versions"), dict) else {}
+    resolved_via_tag: Optional[str] = None
 
-    resolved_version = (
-        pinned_version.strip()
-        if (is_pinned and pinned_version)
-        else str(dist_tags.get("latest") or "").strip()
-    )
+    if not requested_spec:
+        resolved_version = str(dist_tags.get("latest") or "").strip()
+    elif is_pinned:
+        resolved_version = requested_spec
+    elif requested_spec in dist_tags:
+        resolved_via_tag = requested_spec
+        resolved_version = str(dist_tags.get(requested_spec) or "").strip()
+    elif requested_spec in versions_map:
+        resolved_version = requested_spec
+    else:
+        return {
+            "status": "unavailable",
+            "candidate": f"npm:{pkg_name}@{requested_spec}",
+            "error": (
+                f"Requested npm version/range '{requested_spec}' is not an exact version or known dist-tag; "
+                "refusing to silently audit 'latest'."
+            ),
+        }
+
     if not resolved_version or resolved_version not in versions_map:
         return {
             "status": "unavailable",
-            "candidate": f"npm:{pkg_name}@{resolved_version or pinned_version or 'latest'}",
-            "error": f"Version '{resolved_version or pinned_version or 'latest'}' not found on npm.",
+            "candidate": f"npm:{pkg_name}@{resolved_version or requested_spec or 'latest'}",
+            "error": f"Version '{resolved_version or requested_spec or 'latest'}' not found on npm.",
         }
 
     ver_meta = versions_map[resolved_version] if isinstance(versions_map[resolved_version], dict) else {}
@@ -273,9 +289,14 @@ def inspect_npm_package(
     read_errors: List[str] = []
 
     if not is_pinned:
-        red_flags.append(
-            f"CAUTION: npm package '{pkg_name}' is not pinned to an exact version (resolved latest '{resolved_version}')."
-        )
+        if resolved_via_tag:
+            red_flags.append(
+                f"CAUTION: npm package '{pkg_name}' uses dist-tag '{resolved_via_tag}' instead of an exact version pin (resolved '{resolved_version}')."
+            )
+        else:
+            red_flags.append(
+                f"CAUTION: npm package '{pkg_name}' is not pinned to an exact version (resolved latest '{resolved_version}')."
+            )
 
     repo_matches = _check_repo_match(
         declared_repo,

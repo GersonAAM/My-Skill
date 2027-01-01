@@ -455,6 +455,7 @@ def import_discovered_tools(
     existing_doc = load_registry_fn(registry_path)
     existing_keys = {dedupe_key(str(t.get("name", ""))) for t in existing_doc["tools"]}
     imported: List[str] = []
+    skipped: List[Dict[str, str]] = []
 
     for item in catalog:
         src = str(item.get("source", ""))
@@ -472,16 +473,20 @@ def import_discovered_tools(
             continue
         tags_csv = ",".join(item.get("tags", []))
         origin = "built" if src == "registry-dir" else "installed"
-        upsert_tool_fn(
-            registry_path,
-            name=slug,
-            kind=kind,
-            path=str(item.get("path", "")),
-            summary=str(item.get("summary", "")) or f"Discovered {kind} ({slug})",
-            tags=tags_csv,
-            origin=origin,
-            dry_run=dry_run,
-        )
+        try:
+            upsert_tool_fn(
+                registry_path,
+                name=slug,
+                kind=kind,
+                path=str(item.get("path", "")),
+                summary=str(item.get("summary", "")) or f"Discovered {kind} ({slug})",
+                tags=tags_csv,
+                origin=origin,
+                dry_run=dry_run,
+            )
+        except ValueError as exc:
+            skipped.append({"name": slug, "reason": str(exc)})
+            continue
         existing_keys.add(dkey)
         imported.append(slug)
 
@@ -492,6 +497,9 @@ def import_discovered_tools(
         "imported_count": len(imported),
         "imported": sorted(imported),
     }
+    if skipped:
+        out["skipped_count"] = len(skipped)
+        out["skipped"] = skipped
     if dry_run:
         out["dry_run"] = True
     return out

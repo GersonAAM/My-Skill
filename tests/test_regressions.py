@@ -2283,6 +2283,36 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
             expanded_combo = _common_mod.expand_portable_path("$AGENT_REGISTRY_HOME/tools/alpha")
             self.assertEqual(expanded_combo, str(tool_dir.resolve()))
 
+    def test_import_discovered_skips_offending_entry_instead_of_aborting(self) -> None:
+        fake_discovered = [
+            {
+                "name": "bad-skill",
+                "kind": "skill",
+                "path": str(self.base / "bad-skill"),
+                "source": "user-skill",
+                "tags": ["auth"],
+                "summary": "Login with --token abcd1234efgh5678",
+            },
+            {
+                "name": "good-skill",
+                "kind": "skill",
+                "path": str(self.base / "good-skill"),
+                "source": "user-skill",
+                "tags": ["pdf"],
+                "summary": "Extract text from PDF files",
+            },
+        ]
+        with mock.patch.dict(sys.modules, {"scan_local": scan_local}), \
+                mock.patch.object(scan_local, "load_registered_tools", return_value=[]), \
+                mock.patch.object(scan_local, "scan_default_targets", return_value=fake_discovered), \
+                mock.patch.object(scan_local, "collect_custom_paths", return_value=[]):
+            res = register_tool.import_discovered_tools(self.registry_file, project_dir=str(self.base / "proj"))
+
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["imported"], ["good-skill"])
+        self.assertEqual(res["skipped_count"], 1)
+        self.assertEqual(res["skipped"][0]["name"], "bad-skill")
+
 
 if __name__ == "__main__":
     unittest.main()

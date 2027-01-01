@@ -505,7 +505,7 @@ def http_get_json(
     url: str,
     timeout_sec: int,
     headers: Optional[Dict[str, str]] = None,
-    max_bytes: int = 524288,
+    max_bytes: int = 4 * 1024 * 1024,
 ) -> Tuple[Optional[Any], Optional[str]]:
     """Zero-dependency stdlib HTTPS JSON reader; returns `(parsed_json, error_message)`."""
     req_headers = {
@@ -517,8 +517,10 @@ def http_get_json(
     req = Request(url, headers=req_headers, method="GET")
     try:
         with urlopen(req, timeout=max(1, timeout_sec)) as resp:
-            raw = resp.read(max_bytes).decode("utf-8", errors="replace")
-        return json.loads(raw), None
+            raw_bytes = resp.read(max_bytes + 1)
+        if len(raw_bytes) > max_bytes:
+            return None, f"Response truncated (exceeded {max_bytes} bytes)"
+        return json.loads(raw_bytes.decode("utf-8", errors="replace")), None
     except HTTPError as exc:
         return None, f"HTTP {exc.code}: {exc.reason}"
     except URLError as exc:
@@ -532,7 +534,7 @@ def http_post_json(
     payload: Any,
     timeout_sec: int,
     headers: Optional[Dict[str, str]] = None,
-    max_bytes: int = 524288,
+    max_bytes: int = 4 * 1024 * 1024,
 ) -> Tuple[Optional[Any], Optional[str]]:
     """Zero-dependency stdlib HTTPS JSON POST helper; returns `(parsed_json, error_message)`."""
     body = json.dumps(payload).encode("utf-8")
@@ -546,8 +548,10 @@ def http_post_json(
     req = Request(url, data=body, headers=req_headers, method="POST")
     try:
         with urlopen(req, timeout=max(1, timeout_sec)) as resp:
-            raw = resp.read(max_bytes).decode("utf-8", errors="replace")
-        return json.loads(raw), None
+            raw_bytes = resp.read(max_bytes + 1)
+        if len(raw_bytes) > max_bytes:
+            return None, f"Response truncated (exceeded {max_bytes} bytes)"
+        return json.loads(raw_bytes.decode("utf-8", errors="replace")), None
     except HTTPError as exc:
         return None, f"HTTP {exc.code}: {exc.reason}"
     except URLError as exc:

@@ -2193,6 +2193,49 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
                 f"Expected {expected_prefix} for {rel_path} ({src!r}), got: {flags}",
             )
 
+    def test_large_http_response_reports_truncation_and_npm_falls_back(self) -> None:
+        class _FakeResp:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, n: int = -1) -> bytes:
+                return self._body[:n] if n >= 0 else self._body
+
+        _common_mod = load_script_module("_common", "_common.py")
+        big_json = b'{"a":"' + (b"x" * 200) + b'"}'
+        with mock.patch.object(_common_mod, "urlopen", side_effect=lambda *a, **kw: _FakeResp(big_json)):
+            data, err = _common_mod.http_get_json("https://example.com/big.json", timeout_sec=5, max_bytes=64)
+        self.assertIsNone(data)
+        self.assertIsNotNone(err)
+        self.assertIn("truncated", err.lower())
+
+        def fake_npm_get(url: str, timeout_sec: int, headers=None):
+            if url.endswith("/typescript/5.7.2"):
+                return {
+                    "name": "typescript",
+                    "version": "5.7.2",
+                    "license": "Apache-2.0",
+                    "repository": {"url": "https://github.com/microsoft/TypeScript"},
+                    "dependencies": {},
+                }, None
+            return None, "Response truncated (exceeded 4194304 bytes)"
+
+        with mock.patch.object(inspect_candidate, "http_get_json", side_effect=fake_npm_get), \
+                mock.patch.object(inspect_candidate, "http_post_json", return_value=({"vulns": []}, None)):
+            rep = inspect_candidate.inspect_npm_package(
+                "typescript", "5.7.2", "microsoft/TypeScript", timeout_sec=5
+            )
+        self.assertEqual(rep["status"], "ok")
+        self.assertEqual(rep["candidate"], "npm:typescript@5.7.2")
+        self.assertEqual(rep["license"]["spdx"], "Apache-2.0")
+        self.assertTrue(rep["repo_matches_expected"])
+
 
 if __name__ == "__main__":
     unittest.main()

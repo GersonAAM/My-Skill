@@ -228,8 +228,29 @@ def inspect_npm_package(
 ) -> Dict[str, Any]:
     """Audit an npm package for license, maintenance, install scripts, repo ownership, version pinning, and OSV vulns."""
     get_fn = get_json_fn or http_get_json
+    requested_spec = pinned_version.strip() if pinned_version else ""
+    is_pinned = _is_exact_pinned_version(requested_spec or None)
+    resolved_via_tag: Optional[str] = None
+
     url = f"{NPM_REGISTRY_API}/{quote(pkg_name, safe='@/')}"
     data, err = get_fn(url, timeout_sec=timeout_sec)
+    used_version_endpoint = False
+
+    # Huge npm packuments (e.g. typescript, express) exceed the HTTP byte cap;
+    # fall back to the compact `/<pkg>/<version-or-tag>` endpoint when possible.
+    if (err and "truncated" in err.lower()) and (
+        not requested_spec or is_pinned or re.match(r"^[A-Za-z][A-Za-z0-9._-]*$", requested_spec)
+    ):
+        ver_seg = requested_spec or "latest"
+        ver_url = f"{url}/{quote(ver_seg, safe='')}"
+        vdata, verr = get_fn(ver_url, timeout_sec=timeout_sec)
+        if not verr and isinstance(vdata, dict) and isinstance(vdata.get("version"), str):
+            data = vdata
+            err = None
+            used_version_endpoint = True
+            if requested_spec and not is_pinned:
+                resolved_via_tag = requested_spec
+
     if err or not isinstance(data, dict):
         return {
             "status": "unavailable",
@@ -237,45 +258,49 @@ def inspect_npm_package(
             "error": err or "Could not fetch npm package metadata",
         }
 
-    requested_spec = pinned_version.strip() if pinned_version else ""
-    is_pinned = _is_exact_pinned_version(requested_spec or None)
-    dist_tags = data.get("dist-tags") if isinstance(data.get("dist-tags"), dict) else {}
-    versions_map = data.get("versions") if isinstance(data.get("versions"), dict) else {}
-    resolved_via_tag: Optional[str] = None
-
-    if not requested_spec:
-        resolved_version = str(dist_tags.get("latest") or "").strip()
-    elif is_pinned:
-        resolved_version = requested_spec
-    elif requested_spec in dist_tags:
-        resolved_via_tag = requested_spec
-        resolved_version = str(dist_tags.get(requested_spec) or "").strip()
-    elif requested_spec in versions_map:
-        resolved_version = requested_spec
+    if used_version_endpoint:
+        ver_meta = data
+        resolved_version = str(ver_meta.get("version") or "").strip()
+        time_map: Dict[str, Any] = {}
+        pushed_raw = ""
     else:
-        return {
-            "status": "unavailable",
-            "candidate": f"npm:{pkg_name}@{requested_spec}",
-            "error": (
-                f"Requested npm version/range '{requested_spec}' is not an exact version or known dist-tag; "
-                "refusing to silently audit 'latest'."
-            ),
-        }
+        dist_tags = data.get("dist-tags") if isinstance(data.get("dist-tags"), dict) else {}
+        versions_map = data.get("versions") if isinstance(data.get("versions"), dict) else {}
 
-    if not resolved_version or resolved_version not in versions_map:
-        return {
-            "status": "unavailable",
-            "candidate": f"npm:{pkg_name}@{resolved_version or requested_spec or 'latest'}",
-            "error": f"Version '{resolved_version or requested_spec or 'latest'}' not found on npm.",
-        }
+        if not requested_spec:
+            resolved_version = str(dist_tags.get("latest") or "").strip()
+        elif is_pinned:
+            resolved_version = requested_spec
+        elif requested_spec in dist_tags:
+            resolved_via_tag = requested_spec
+            resolved_version = str(dist_tags.get(requested_spec) or "").strip()
+        elif requested_spec in versions_map:
+            resolved_version = requested_spec
+        else:
+            return {
+                "status": "unavailable",
+                "candidate": f"npm:{pkg_name}@{requested_spec}",
+                "error": (
+                    f"Requested npm version/range '{requested_spec}' is not an exact version or known dist-tag; "
+                    "refusing to silently audit 'latest'."
+                ),
+            }
 
-    ver_meta = versions_map[resolved_version] if isinstance(versions_map[resolved_version], dict) else {}
+        if not resolved_version or resolved_version not in versions_map:
+            return {
+                "status": "unavailable",
+                "candidate": f"npm:{pkg_name}@{resolved_version or requested_spec or 'latest'}",
+                "error": f"Version '{resolved_version or requested_spec or 'latest'}' not found on npm.",
+            }
+
+        ver_meta = versions_map[resolved_version] if isinstance(versions_map[resolved_version], dict) else {}
+        time_map = data.get("time") if isinstance(data.get("time"), dict) else {}
+        pushed_raw = str(time_map.get(resolved_version) or time_map.get("modified") or "")
+
     license_spdx = _extract_npm_license(ver_meta)
     if license_spdx == "NONE":
         license_spdx = _extract_npm_license(data)
 
-    time_map = data.get("time") if isinstance(data.get("time"), dict) else {}
-    pushed_raw = str(time_map.get(resolved_version) or time_map.get("modified") or "")
     pushed_date = pushed_raw[:10] if len(pushed_raw) >= 10 else pushed_raw
 
     declared_repo = _normalize_repo_slug(

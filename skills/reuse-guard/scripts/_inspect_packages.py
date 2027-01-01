@@ -616,6 +616,7 @@ def inspect_mcp_server(
     }
     inspected_files: Dict[str, str] = {}
 
+    skipped_pkg_types: List[str] = []
     raw_pkgs = matched_srv.get("packages")
     if isinstance(raw_pkgs, list):
         for pkg in raw_pkgs[:3]:
@@ -625,6 +626,8 @@ def inspect_mcp_server(
             pkg_id = str(pkg.get("identifier") or pkg.get("name") or "").strip()
             pkg_ver = str(pkg.get("version") or "").strip() or None
             if not pkg_id or reg_type not in ("npm", "pypi"):
+                if reg_type and reg_type not in skipped_pkg_types:
+                    skipped_pkg_types.append(reg_type)
                 continue
             if reg_type == "npm":
                 pkg_rep = inspect_npm_package(
@@ -670,6 +673,17 @@ def inspect_mcp_server(
                 license_info = pkg_rep["license"]
             if not maintenance_info.get("pushed"):
                 maintenance_info = pkg_rep["maintenance"]
+
+    if not audited_packages:
+        if skipped_pkg_types:
+            types_str = ", ".join(skipped_pkg_types)
+            read_errors.append(
+                f"No auditable npm/PyPI backing packages found (unsupported registry type(s): {types_str}); manual review required."
+            )
+        else:
+            read_errors.append(
+                "MCP Registry entry declares no auditable npm/PyPI backing packages; manual review required."
+            )
 
     sec_signal = "blocker" if any(f.startswith("BLOCKER:") for f in red_flags) else ("caution" if red_flags else "pass")
     manifest_audit = {

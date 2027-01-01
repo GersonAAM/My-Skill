@@ -2120,6 +2120,50 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         self.assertFalse(rep["eligible_for_reuse"])
         self.assertEqual(rep["security"]["signal"], "blocker")
 
+    def test_mcp_oci_only_server_fails_closed(self) -> None:
+        oci_doc = {
+            "servers": [
+                {
+                    "server": {
+                        "name": "io.github.acme/oci-mcp",
+                        "description": "OCI-only MCP server",
+                        "version": "1.0.0",
+                        "repository": {"url": "https://github.com/acme/oci-mcp"},
+                        "packages": [
+                            {
+                                "registryType": "oci",
+                                "identifier": "ghcr.io/acme/oci-mcp:1.0.0",
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+        with mock.patch.object(inspect_candidate, "http_get_json", return_value=(oci_doc, None)):
+            rep = inspect_candidate.inspect_mcp_server("io.github.acme/oci-mcp", None, timeout_sec=5)
+        self.assertEqual(rep["status"], "ok")
+        self.assertFalse(rep["eligible_for_reuse"])
+        self.assertEqual(rep["security"]["signal"], "unknown")
+        self.assertTrue(any("oci" in e.lower() for e in rep["read_errors"]))
+
+        empty_doc = {
+            "servers": [
+                {
+                    "server": {
+                        "name": "io.github.acme/remote-mcp",
+                        "description": "Remote-only MCP server",
+                        "version": "1.0.0",
+                        "packages": [],
+                    }
+                }
+            ]
+        }
+        with mock.patch.object(inspect_candidate, "http_get_json", return_value=(empty_doc, None)):
+            rep_empty = inspect_candidate.inspect_mcp_server("io.github.acme/remote-mcp", None, timeout_sec=5)
+        self.assertEqual(rep_empty["status"], "ok")
+        self.assertFalse(rep_empty["eligible_for_reuse"])
+        self.assertEqual(rep_empty["security"]["signal"], "unknown")
+
 
 if __name__ == "__main__":
     unittest.main()

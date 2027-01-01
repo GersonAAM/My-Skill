@@ -2252,6 +2252,37 @@ class OptimizationAndPrecisionRegressionTests(unittest.TestCase):
         for u in seen_urls:
             self.assertIn("version=latest", u, f"Missing version=latest in MCP Registry URL: {u}")
 
+    def test_symlinked_tools_json_and_combined_env_preserve_registry_home(self) -> None:
+        _common_mod = load_script_module("_common", "_common.py")
+        reg_home = self.base / "agent-home"
+        dotfiles_dir = self.base / "dotfiles"
+        tool_dir = reg_home / "tools" / "alpha"
+        tool_dir.mkdir(parents=True)
+        dotfiles_dir.mkdir(parents=True)
+        real_tools_json = dotfiles_dir / "tools.json"
+        real_tools_json.write_text('{"schema_version": 1, "tools": []}', encoding="utf-8")
+        link_tools_json = reg_home / "tools.json"
+        try:
+            os.symlink(real_tools_json, link_tools_json)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks not available")
+
+        with mock.patch.dict(os.environ, {"AGENT_REGISTRY_HOME": str(reg_home)}, clear=False):
+            os.environ.pop("AGENT_REGISTRY_FILE", None)
+            resolved_path = _common_mod.resolve_registry_path(None)
+            self.assertEqual(resolved_path, link_tools_json)
+            expanded = _common_mod.expand_portable_path("$AGENT_REGISTRY_HOME/tools/alpha", resolved_path)
+            self.assertEqual(expanded, str(tool_dir.resolve()))
+
+        # Combining AGENT_REGISTRY_FILE + AGENT_REGISTRY_HOME must still honor AGENT_REGISTRY_HOME
+        with mock.patch.dict(
+            os.environ,
+            {"AGENT_REGISTRY_HOME": str(reg_home), "AGENT_REGISTRY_FILE": str(real_tools_json)},
+            clear=False,
+        ):
+            expanded_combo = _common_mod.expand_portable_path("$AGENT_REGISTRY_HOME/tools/alpha")
+            self.assertEqual(expanded_combo, str(tool_dir.resolve()))
+
 
 if __name__ == "__main__":
     unittest.main()

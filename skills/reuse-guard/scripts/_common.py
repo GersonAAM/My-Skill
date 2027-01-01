@@ -269,16 +269,25 @@ def is_external_ref(raw_path: str) -> bool:
     return bool(EXTERNAL_REF_PATTERN.match(raw_path.strip()))
 
 
+def resolve_registry_home(registry_path: Optional[Path] = None) -> Path:
+    """Resolve logical `$AGENT_REGISTRY_HOME` without following a symlinked tools.json."""
+    env_home = os.environ.get("AGENT_REGISTRY_HOME", "").strip()
+    if env_home and (
+        registry_path is None
+        or os.path.normpath(str(registry_path)) == os.path.normpath(str(resolve_registry_path(None)))
+    ):
+        return abs_path(env_home)
+    if registry_path is not None:
+        return Path(os.path.abspath(os.path.expanduser(str(registry_path)))).parent
+    return resolve_registry_path(None).parent
+
+
 def expand_portable_path(raw_path: str, registry_path: Optional[Path] = None) -> str:
     """Expand `$AGENT_REGISTRY_HOME` and `~` in local paths while leaving external URIs intact."""
     value = raw_path.strip()
     if not value or is_external_ref(value):
         return value
-    reg_home = (
-        registry_path.parent
-        if registry_path is not None
-        else resolve_registry_path(None).parent
-    )
+    reg_home = resolve_registry_home(registry_path)
     if value == PORTABLE_HOME_TOKEN:
         return str(abs_path(str(reg_home)))
     for prefix in (PORTABLE_HOME_TOKEN + "/", PORTABLE_HOME_TOKEN + "\\"):
@@ -294,11 +303,7 @@ def to_portable_path(raw_path: str, registry_path: Optional[Path] = None) -> str
     if not value or is_external_ref(value):
         return value
     resolved = abs_path(value)
-    reg_home = (
-        abs_path(str(registry_path.parent))
-        if registry_path is not None
-        else abs_path(str(resolve_registry_path(None).parent))
-    )
+    reg_home = abs_path(str(resolve_registry_home(registry_path)))
     try:
         rel_reg = resolved.relative_to(reg_home)
         rel_posix = rel_reg.as_posix()
@@ -315,14 +320,15 @@ def to_portable_path(raw_path: str, registry_path: Optional[Path] = None) -> str
 
 
 def resolve_registry_path(explicit_path: Optional[str] = None) -> Path:
+    """Resolve tools.json path while preserving its logical directory when symlinked."""
     if explicit_path:
-        return abs_path(explicit_path)
+        return Path(os.path.abspath(os.path.expanduser(explicit_path)))
     env_file = os.environ.get("AGENT_REGISTRY_FILE", "").strip()
     if env_file:
-        return abs_path(env_file)
+        return Path(os.path.abspath(os.path.expanduser(env_file)))
     env_home = os.environ.get("AGENT_REGISTRY_HOME", "").strip()
-    base_dir = abs_path(env_home) if env_home else Path.home() / ".agent-registry"
-    return abs_path(str(base_dir / "tools.json"))
+    base_dir = Path(os.path.abspath(os.path.expanduser(env_home))) if env_home else Path(os.path.abspath(str(Path.home() / ".agent-registry")))
+    return base_dir / "tools.json"
 
 
 def validate_registry_data(data: Any, registry_path: Path) -> Dict[str, Any]:
